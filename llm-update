@@ -1,0 +1,60 @@
+#!/bin/bash
+# Henter en ny udgave af LLM-serverens scripts fra GitHub og installerer den. Køres som root, normalt fra llm-menu.
+#   llm-update --check     er der en nyere version? (udgang 0 = ja, 3 = nej, 1 = fejl)
+#   llm-update --apply     hent, kontrollér og installér
+# Pakken skal være underskrevet med nøglen i release.pub, og den skal være nyere end den installerede.
+# Går installationen galt, lægges den gamle udgave tilbage.
+set -euo pipefail
+export LC_ALL=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 022
+SETUP=${LLM_SETUP:-/opt/llm-server/setup}
+OLD=$SETUP.old
+NAMESPACE=llm-server-release
+SIGNER=release@llm-server
+NAME=llm-server.tar.gz
+
+die() { printf 'FEJL: %s\n' "$*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "skal køres som root"
+case "${1:-}" in --check|--apply) MODE=$1 ;; *) die "brug: llm-update --check | --apply" ;; esac
+exec 8>/run/llm-server-update.lock
+flock -n 8 || die "en opdatering er allerede i gang"
+
+version_ok() { [[ $1 =~ ^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$ ]]; }
+NOW=$(head -n1 "$SETUP/VERSION" 2>/dev/null || true); version_ok "$NOW" || die "den installerede version kendes ikke"
+REPO=$(head -n1 "$SETUP/REPO" 2>/dev/null || true)
+[[ $REPO =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || die "der er ikke valgt et GitHub-repo til opdateringer"
+BASE=${LLM_UPDATE_BASE:-https://github.com/$REPO/releases/latest/download}
+
+W=$(mktemp -d /var/tmp/llm-update.XXXXXX)
+trap 'rm -rf -- "$W"' EXIT
+for f in "$NAME" "$NAME.sig"; do
+  curl -fsSL --proto '=https,file' --proto-redir '=https' --max-filesize 5000000 --connect-timeout 15 --max-time 120 --retry 2 -o "$W/$f" "$BASE/$f" </dev/null \
+    || die "opdateringen kunne ikke hentes fra GitHub. Tjek internetforbindelsen, og at der er udgivet en version"
+done
+# Intet i pakken læses, før underskriften er godkendt
+printf '%s namespaces="%s" %s\n' "$SIGNER" "$NAMESPACE" "$(cut -d' ' -f1,2 "$SETUP/release.pub")" > "$W/signers"
+ssh-keygen -Y verify -f "$W/signers" -I "$SIGNER" -n "$NAMESPACE" -s "$W/$NAME.sig" < "$W/$NAME" >/dev/null 2>&1 \
+  || die "pakkens underskrift er ikke gyldig; intet er installeret"
+tar -xzf "$W/$NAME" -C "$W" --no-same-owner --no-same-permissions llm-server || die "pakken kunne ikke pakkes ud"
+NEW=$(head -n1 "$W/llm-server/VERSION"); version_ok "$NEW" || die "pakken har ikke et gyldigt versionsnummer"
+if [ "$NEW" = "$NOW" ] || [ "$(printf '%s\n%s\n' "$NOW" "$NEW" | sort -V | tail -n1)" = "$NOW" ]; then
+  echo "Du har den nyeste version ($NOW)."
+  [ "$MODE" = --apply ] || exit 3
+  exit 0
+fi
+if [ "$MODE" = --check ]; then
+  echo "Version $NEW er klar (du har $NOW)."
+  # Kun det nyeste afsnit, uden styretegn, da teksten vises i en terminal
+  awk '/^## /{n++} n==1 && !/^## /' "$W/llm-server/CHANGELOG.md" 2>/dev/null | tr -d '\000-\010\013-\037\177' | head -n 12
+  exit 0
+fi
+
+echo "Opdaterer fra $NOW til $NEW"
+rm -rf -- "$OLD.new"; cp -a "$SETUP" "$OLD.new"; rm -rf -- "$OLD"; mv "$OLD.new" "$OLD"
+if bash "$W/llm-server/install.sh" </dev/null; then
+  echo; echo "Opdateret til version $NEW."
+else
+  echo; echo "Opdateringen lykkedes ikke; version $NOW lægges tilbage."
+  if bash "$OLD/install.sh" </dev/null; then die "version $NEW kunne ikke installeres; version $NOW kører igen"; fi
+  die "hverken version $NEW eller $NOW kunne startes; se loggen med: journalctl -u llm-server"
+fi

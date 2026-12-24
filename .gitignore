@@ -1,0 +1,8 @@
+__pycache__/
+*.gguf
+resultat*.json
+api-key
+*.pem
+*.iso
+*.sha256
+output/

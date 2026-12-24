@@ -1,0 +1,14 @@
+Template: llm/client
+Type: string
+Description: Proxyens adresse:
+ Den eneste maskine, der må bruge sprogmodellen. Skriv en privat IPv4-adresse, fx 192.168.77.10.
+
+Template: llm/admin
+Type: string
+Description: Net, der må logge ind med SSH:
+ Firewallen lukker for alle andre. Skriv en adresse eller et net, fx 192.168.77.0/24.
+
+Template: llm/invalid
+Type: error
+Description: Det er ikke en gyldig privat IPv4-adresse
+ Adressen skal ligge i 10.0.0.0/8, 172.16.0.0/12 eller 192.168.0.0/16. Et net skrives med /8 til /32.

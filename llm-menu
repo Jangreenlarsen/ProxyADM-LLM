@@ -1,0 +1,118 @@
+#!/bin/bash
+# Menu til LLM-serverens API-indstillinger. Alle ændringer laves af install.sh, så de samme kontroller gælder.
+set -uo pipefail
+export LC_ALL=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ETC=/etc/llm-server
+SETUP=/opt/llm-server/setup
+TITLE="LLM-server"
+[ "$(id -u)" = 0 ] || exec sudo -- "$0"
+
+saved() { sed -n "s/^$1=//p" "$ETC/install.conf" 2>/dev/null | head -n1; }
+pause() { echo; read -rsp "Tryk Enter for at gå tilbage til menuen " _ </dev/tty || true; clear; }
+msg() { whiptail --title "$TITLE" --msgbox "$1" 18 76; }
+yes_no() { whiptail --title "$TITLE" --defaultno --yes-button Ja --no-button Nej --yesno "$1" 20 76; }
+input() { whiptail --title "$TITLE" --ok-button Gem --cancel-button Annullér --inputbox "$1" 14 76 "$2" 3>&1 1>&2 2>&3; }
+
+ready() {
+  if [ -e /opt/llm-image/answers ] || [ ! -s "$ETC/api-key" ]; then
+    msg "Installationen er ikke færdig endnu.\n\n$(cat /etc/issue.d/llm.issue 2>/dev/null)"
+    return 1
+  fi
+}
+
+# Kør install.sh med de gemte svar og den ene ændring
+change() {
+  clear
+  echo "Ændringen laves. API'et genstarter og er væk i op til nogle minutter."
+  if bash "$SETUP/install.sh" "$@" </dev/null; then echo; echo "Ændringen er lavet."; RC=0; else echo; echo "Ændringen lykkedes ikke; se fejlen ovenfor."; RC=1; fi
+  pause
+  return "$RC"
+}
+
+addresses() { ip -4 -o addr show scope global | awk '{sub(/\/.*/,"",$4); print $4}' | paste -sd' '; }
+fingerprint() { openssl x509 -in "$ETC/cert.pem" -noout -fingerprint -sha256 | cut -d= -f2; }
+
+status() {
+  local health
+  health=$(curl -s -m 5 --cacert "$ETC/cert.pem" "https://127.0.0.1:$(saved PORT)/health" | grep -q '"ok"' && echo "svarer" || echo "svarer ikke (indlæser måske modellen)")
+  msg "Version:       $(head -n1 "$SETUP/VERSION")
+Tjeneste:      $(systemctl is-active llm-server), API'et $health
+Firewall:      $(nft list table inet llm_server >/dev/null 2>&1 && echo aktiv || echo 'IKKE AKTIV')
+
+Adresse:       $(addresses)
+Port:          $(saved PORT)
+Model:         $(sed -n 's/.*--alias \([^ ]*\).*/\1/p' /etc/systemd/system/llm-server.service)
+Proxy:         $(saved CLIENT)
+SSH fra:       $(saved ADMIN)
+
+Certifikatets fingeraftryk (SHA-256):
+$(fingerprint | cut -c1-48)
+$(fingerprint | cut -c49-)"
+}
+
+show_key() {
+  clear
+  echo "API-nøglen (hemmelig). Den skal bruges i ProxyADM:"; echo
+  cat "$ETC/api-key"
+  pause; printf '\033[3J'; clear
+}
+
+show_cert() {
+  clear
+  echo "Certifikatet (ikke hemmeligt). Det skal bruges i ProxyADM:"; echo
+  cat "$ETC/cert.pem"; echo; echo "SHA-256: $(fingerprint)"
+  pause
+}
+
+test_api() {
+  clear
+  echo "Prøver API'et med ét opdigtet fund ..."; echo
+  python3 -I "$SETUP/prove.py" --quick --url "https://127.0.0.1:$(saved PORT)" --key-file "$ETC/api-key" --ca "$ETC/cert.pem" || true
+  pause
+}
+
+update() {
+  local out rc
+  clear; echo "Spørger GitHub ..."
+  out=$(llm-update --check 2>&1); rc=$?
+  if [ "$rc" != 0 ]; then msg "$out"; return; fi
+  yes_no "$out\n\nInstallér den nu? API'et er væk i nogle minutter. Nøgle, certifikat og indstillinger ændres ikke." || return
+  clear; llm-update --apply; rc=$?
+  pause
+  [ "$rc" = 0 ] && exec /usr/local/sbin/llm-menu        # den nye menu
+}
+
+show_log() { clear; journalctl -u llm-server -n 200 --no-pager -o short-iso | less -S; clear; }
+
+while :; do
+  ready || { clear; exit 0; }
+  choice=$(whiptail --title "$TITLE" --ok-button Vælg --cancel-button Afslut --menu "API: $(addresses) port $(saved PORT)" 21 76 12 \
+    1 "Status" \
+    2 "Vis API-nøglen" \
+    3 "Lav en ny API-nøgle" \
+    4 "Proxyens adresse (hvem må bruge API'et)" \
+    5 "Net, der må logge ind med SSH" \
+    6 "API'ets port" \
+    7 "Model" \
+    8 "Vis certifikatet" \
+    9 "Lav et nyt certifikat (efter ny IP-adresse)" \
+    10 "Prøv API'et" \
+    11 "Vis loggen" \
+    12 "Søg efter opdatering" 3>&1 1>&2 2>&3) || { clear; exit 0; }
+  case $choice in
+    1) status ;;
+    2) show_key ;;
+    3) yes_no "Lav en ny API-nøgle?\n\nDen gamle holder op med at virke med det samme, og den nye skal lægges ind i ProxyADM." && change --new-key && show_key ;;
+    4) new=$(input "Proxyens adresse. Flere adresser skilles med komma.\nAlle andre holdes ude af firewallen." "$(saved CLIENT)") && [ -n "$new" ] && [ "$new" != "$(saved CLIENT)" ] && change --client "$new" ;;
+    5) new=$(input "Adresse eller net, der må logge ind med SSH, fx 192.168.77.0/24.\nFlere skilles med komma. Konsollen virker altid." "$(saved ADMIN)") && [ -n "$new" ] && [ "$new" != "$(saved ADMIN)" ] && change --admin "$new" ;;
+    6) new=$(input "API'ets port (1024-65535). Den skal også rettes i ProxyADM." "$(saved PORT)") && [ -n "$new" ] && [ "$new" != "$(saved PORT)" ] && change --port "$new" ;;
+    7) new=$(whiptail --title "$TITLE" --ok-button Vælg --cancel-button Annullér --default-item "$(saved MODEL)" --menu "Er modellen ikke hentet før, hentes den nu." 13 76 2 \
+         26b "Gemma 4 26B A4B: bedst, kræver 24 GB RAM (15 GB)" e4b "Gemma 4 E4B: hurtigere, kræver 8 GB RAM (5 GB)" 3>&1 1>&2 2>&3) \
+         && [ "$new" != "$(saved MODEL)" ] && change --model "$new" ;;
+    8) show_cert ;;
+    9) yes_no "Lav et nyt certifikat med serverens nuværende adresse?\n\nDet nye certifikat skal lægges ind i ProxyADM." && change --new-cert && show_cert ;;
+    10) test_api ;;
+    11) show_log ;;
+    12) update ;;
+  esac
+done

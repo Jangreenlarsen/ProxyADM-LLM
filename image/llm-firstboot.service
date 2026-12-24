@@ -1,0 +1,16 @@
+[Unit]
+Description=Henter modellen og sætter LLM-serveren op (første start)
+ConditionPathExists=/opt/llm-image/answers
+Wants=network-online.target
+After=network-online.target time-sync.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/llm-image/firstboot.sh
+Restart=on-failure
+RestartSec=60
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

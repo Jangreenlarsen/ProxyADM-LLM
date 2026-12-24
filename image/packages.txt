@@ -1,0 +1,24 @@
+# Pakkerne på ISO'en: det, install.sh kræver, når llama.cpp er bygget på forhånd, og grundsystemet ud over Debians minimum
+ca-certificates
+curl
+openssl
+libssl3t64
+libgomp1
+libstdc++6
+nftables
+python3
+iproute2
+unattended-upgrades
+whiptail
+openssh-server
+sudo
+ifupdown
+systemd-timesyncd
+tzdata
+dbus
+kmod
+procps
+iputils-ping
+logrotate
+less
+nano
