@@ -89,7 +89,7 @@ awk '$4 ~ /^SHA256:/ && length($4) == 71 {print substr($4, 8) "  " $2}' "$WORK/u
 echo "   $(wc -l < "$WORK/names") pakker, $(du -sm "$WORK/add/repo" | cut -f1) MB"
 
 echo "== LLM-server $VERSION"
-FILES=("$SRC/install.sh" "$SRC/build-llama.sh" "$SRC/prove.py" "$SRC/llm-menu" "$SRC/README.md" "$SRC/VERSION" "$SRC/REPO" "$SRC/release.pub" "$SRC/llm-update" "$HERE"/{ask.sh,late.sh,firstboot.sh,llm-menu.sh,llm-firstboot.service,packages.txt,questions.templates,preseed.cfg})
+FILES=("$SRC/install.sh" "$SRC/build-llama.sh" "$SRC/prove.py" "$SRC/hunt.py" "$SRC/llm-menu" "$SRC/README.md" "$SRC/VERSION" "$SRC/REPO" "$SRC/release.pub" "$SRC/llm-update" "$HERE"/{ask.sh,late.sh,firstboot.sh,llm-menu.sh,llm-firstboot.service,packages.txt,questions.templates,preseed.cfg})
 if grep -lU $'\r' "${FILES[@]}"; then die "filerne har Windows-linjeskift; byg fra en ren udtjekning"; fi
 cp "${FILES[@]}" "$WORK/add/"
 if (( TEST )); then

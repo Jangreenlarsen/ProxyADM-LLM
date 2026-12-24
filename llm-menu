@@ -9,7 +9,7 @@ TITLE="LLM-server"
 
 saved() { sed -n "s/^$1=//p" "$ETC/install.conf" 2>/dev/null | head -n1; }
 pause() { echo; read -rsp "Tryk Enter for at gå tilbage til menuen " _ </dev/tty || true; clear; }
-msg() { whiptail --title "$TITLE" --msgbox "$1" 18 76; }
+msg() { whiptail --title "$TITLE" --msgbox "$1" 20 76; }
 yes_no() { whiptail --title "$TITLE" --defaultno --yes-button Ja --no-button Nej --yesno "$1" 20 76; }
 input() { whiptail --title "$TITLE" --ok-button Gem --cancel-button Annullér --inputbox "$1" 14 76 "$2" 3>&1 1>&2 2>&3; }
 
@@ -82,11 +82,45 @@ update() {
   [ "$rc" = 0 ] && exec /usr/local/sbin/llm-menu        # den nye menu
 }
 
+# Natanalysen kører som sin egen tjeneste, så den fortsætter, når menuen eller SSH lukkes
+HUNT=llm-hunt HUNT_OUT=/root/natanalyse
+hunt() {
+  local pick name; name=$(sed -n 's/.*--alias \([^ ]*\).*/\1/p' /etc/systemd/system/llm-server.service)
+  if systemctl is-active -q "$HUNT"; then
+    pick=$(whiptail --title "$TITLE" --ok-button Vælg --cancel-button Tilbage --menu "Prøven er i gang med $name." 12 76 2 1 "Se, hvor langt den er" 2 "Stop den (den kan fortsætte senere)" 3>&1 1>&2 2>&3) || return
+    case $pick in
+      1) clear; journalctl -u "$HUNT" -n 40 --no-pager -o cat; pause ;;
+      2) systemctl stop "$HUNT"; msg "Prøven er stoppet. Vælg Start for at fortsætte, hvor den slap." ;;
+    esac
+    return
+  fi
+  pick=$(whiptail --title "$TITLE" --ok-button Vælg --cancel-button Tilbage --menu "Kan modellen finde det, faste regler ikke ser? 16 opdigtede døgn med kendt facit." 13 76 3 \
+    1 "Start eller fortsæt med $name (tager timer)" 2 "Læs svarene" 3 "Vis forløbet af den seneste prøve" 3>&1 1>&2 2>&3) || return
+  case $pick in
+    1) [ "$(saved MODEL)" = qwen4 ] || yes_no "Prøven er lavet til Qwen4, og nu kører $name.\n\nVil du alligevel prøve med den? Ellers skift først model i menuen." || return
+       systemctl reset-failed "$HUNT" 2>/dev/null
+       if systemd-run -q --unit="$HUNT" --property=UMask=0077 --setenv=PYTHONUNBUFFERED=1 python3 -I "$SETUP/hunt.py" --url "https://127.0.0.1:$(saved PORT)" --key-file "$ETC/api-key" --ca "$ETC/cert.pem" --out "$HUNT_OUT.json"; then
+         msg "Prøven er startet. Du kan lukke vinduet; den fortsætter.\n\nVælg punktet igen for at se, hvor langt den er. Svarene lægges i $HUNT_OUT.md efter hvert døgn."
+       else msg "Prøven kunne ikke startes."; fi ;;
+    2) if [ -s "$HUNT_OUT.md" ]; then clear; less "$HUNT_OUT.md"; clear; else msg "Der er ingen svar endnu."; fi ;;
+    3) clear; journalctl -u "$HUNT" -n 40 --no-pager -o cat; pause ;;
+  esac
+}
+
+pick_model() {
+  local new
+  new=$(whiptail --title "$TITLE" --ok-button Vælg --cancel-button Annullér --default-item "$(saved MODEL)" --menu "Er modellen ikke hentet før, hentes den nu." 14 76 3 \
+    26b "Gemma 4 26B: godt dansk, kræver 24 GB RAM (15 GB)" e4b "Gemma 4 E4B: hurtigere, 8 GB RAM (5 GB)" qwen4 "Qwen4 35B: til natanalysen, 40 GB RAM (33 GB)" 3>&1 1>&2 2>&3) || return
+  [ "$new" != "$(saved MODEL)" ] || ! systemctl is-active -q llm-server || return      # samme model igen: en afbrudt hentning fortsætter
+  if systemctl is-active -q "$HUNT"; then msg "Natanalysen er i gang. Stop den først."; return; fi
+  if yes_no "Skift til $new?\n\nSkal den hentes, er API'et væk imens; 33 GB kan tage timer. Er der ikke plads på disken, slettes de andre modeller først. De kan hentes igen."; then change --model "$new" --make-room; fi
+}
+
 show_log() { clear; journalctl -u llm-server -n 200 --no-pager -o short-iso | less -S; clear; }
 
 while :; do
   ready || { clear; exit 0; }
-  choice=$(whiptail --title "$TITLE" --ok-button Vælg --cancel-button Afslut --menu "API: $(addresses) port $(saved PORT)" 21 76 12 \
+  choice=$(whiptail --title "$TITLE" --ok-button Vælg --cancel-button Afslut --menu "API: $(addresses) port $(saved PORT)" 22 76 13 \
     1 "Status" \
     2 "Vis API-nøglen" \
     3 "Lav en ny API-nøgle" \
@@ -98,7 +132,8 @@ while :; do
     9 "Lav et nyt certifikat (efter ny IP-adresse)" \
     10 "Prøv API'et" \
     11 "Vis loggen" \
-    12 "Søg efter opdatering" 3>&1 1>&2 2>&3) || { clear; exit 0; }
+    12 "Søg efter opdatering" \
+    13 "Prøv natanalysen" 3>&1 1>&2 2>&3) || { clear; exit 0; }
   case $choice in
     1) status ;;
     2) show_key ;;
@@ -106,13 +141,12 @@ while :; do
     4) new=$(input "Proxyens adresse. Flere adresser skilles med komma.\nAlle andre holdes ude af firewallen." "$(saved CLIENT)") && [ -n "$new" ] && [ "$new" != "$(saved CLIENT)" ] && change --client "$new" ;;
     5) new=$(input "Adresse eller net, der må logge ind med SSH, fx 192.168.77.0/24.\nFlere skilles med komma. Konsollen virker altid." "$(saved ADMIN)") && [ -n "$new" ] && [ "$new" != "$(saved ADMIN)" ] && change --admin "$new" ;;
     6) new=$(input "API'ets port (1024-65535). Den skal også rettes i ProxyADM." "$(saved PORT)") && [ -n "$new" ] && [ "$new" != "$(saved PORT)" ] && change --port "$new" ;;
-    7) new=$(whiptail --title "$TITLE" --ok-button Vælg --cancel-button Annullér --default-item "$(saved MODEL)" --menu "Er modellen ikke hentet før, hentes den nu." 13 76 2 \
-         26b "Gemma 4 26B A4B: bedst, kræver 24 GB RAM (15 GB)" e4b "Gemma 4 E4B: hurtigere, kræver 8 GB RAM (5 GB)" 3>&1 1>&2 2>&3) \
-         && [ "$new" != "$(saved MODEL)" ] && change --model "$new" ;;
+    7) pick_model ;;
     8) show_cert ;;
     9) yes_no "Lav et nyt certifikat med serverens nuværende adresse?\n\nDet nye certifikat skal lægges ind i ProxyADM." && change --new-cert && show_cert ;;
     10) test_api ;;
     11) show_log ;;
     12) update ;;
+    13) hunt ;;
   esac
 done

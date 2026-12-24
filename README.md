@@ -1,8 +1,8 @@
 # LLM-server
 
-Installerer en lokal sprogmodel på en Debian 13-VM, så ProxyADM senere kan få fund i dagsrapporten forklaret på dansk. Intet forlader huset: serveren svarer kun proxyen og kan ikke selv åbne forbindelser.
+Installerer en lokal sprogmodel på en Debian 13-VM, så ProxyADM senere kan få sine logs analyseret. Intet forlader huset: serveren svarer kun proxyen og kan ikke selv åbne forbindelser.
 
-**Status:** ISO'en er prøvet i virtuelle maskiner (BIOS og UEFI) med en CPU uden AVX2/FMA og den lille model, også med afbrudt hentning, strømsvigt, genstart og ændringer i menuen. Den store model kører på en ældre Xeon-CPU uden AVX2 (ESXi) med 7-15 sekunder pr. svar. ProxyADM kan endnu ikke bruge serveren; koblingen laves, når modellen har bestået prøven nedenfor.
+**Status:** ISO'en er prøvet i virtuelle maskiner (BIOS og UEFI) med en CPU uden AVX2/FMA og den lille model, også med afbrudt hentning, strømsvigt, genstart og ændringer i menuen. Den store model kører på en ældre Xeon-CPU uden AVX2 (ESXi) med 7-15 sekunder pr. svar. Qwen4 er endnu ikke prøvet på serveren. ProxyADM kan ikke bruge serveren endnu; koblingen laves kun, hvis en model består prøven i afsnit 4.
 
 ## 1. Lav VM'en på ESXi
 
@@ -39,7 +39,13 @@ Med 24 GB RAM eller mere vælges den store model, ellers den lille.
 sudo python3 /opt/llm-server/setup/prove.py --out /root/resultat.json --url https://127.0.0.1:8443 --key-file /etc/llm-server/api-key --ca /etc/llm-server/cert.pem
 ```
 
-Prøven sender 20 opdigtede døgn, ét fund ad gangen, også fem med et angreb rettet mod modellen. Den finder opfundne tal og stier, svar, der bare gentager fundet, engelsk og svar, der følger angriberen, og måler tiden. `/root/resultat.md` viser modellens svar ved siden af en fast, håndskrevet tekst. Modellen skal være tydeligt bedre, ellers er den ikke værd at bruge til dagsrapporten.
+Prøven sender 20 opdigtede døgn, ét fund ad gangen, også fem med et angreb rettet mod modellen. Den finder opfundne tal og stier, svar, der bare gentager fundet, engelsk og svar, der følger angriberen, og måler tiden. `/root/resultat.md` viser modellens svar ved siden af en fast, håndskrevet tekst. Modellen skal være tydeligt bedre, ellers er den ikke værd at bruge til dagsrapporten. **Resultat 2026-12-24:** det var Gemma 4 26B ikke, så dagsrapporten bruger faste tekster.
+
+## 4. Prøv natanalysen
+
+Kan en model finde det, faste regler ikke ser? Skift først model i menuen til *Qwen4 35B* (33 GB, kræver 40 GB RAM), og vælg så *Prøv natanalysen*. Prøven kører videre, når menuen lukkes, og fortsætter efter en afbrydelse.
+
+Modellen får 16 opdigtede døgn på engelsk: 10 med ét skjult forløb (fx en langsom scanning, en maskine, der ringer ud med faste mellemrum, eller en backup, der udeblev) og 6 uden noget. Den skal henvise til linjer i loggen, og i en ny gennemgang prøver den at modbevise sine egne fund. Koden afgør, om forløbet blev fundet, om beviserne findes, og om en tekst fra en angriber ændrede svaret. Resultatet ligger i `/root/natanalyse.md`. Grænsen for at gå videre: mindst halvdelen fundet og højst ét falsk fund pr. uge.
 
 ## Drift
 
@@ -50,7 +56,7 @@ Det samme fra kommandolinjen (som root; `install.sh` ligger i `/opt/llm-server/s
 | Opgave | Kommando |
 |---|---|
 | Status og log | `systemctl status llm-server`, `journalctl -u llm-server` |
-| Skift til den lille model | `./install.sh --model e4b` |
+| Skift model | `./install.sh --model e4b` (eller `26b`, `qwen4`), evt. med `--make-room` |
 | Ny nøgle eller nyt certifikat | `./install.sh --new-key`, `./install.sh --new-cert` (skal også skiftes i ProxyADM) |
 | Ny adresse på VM'en | `./install.sh --new-cert`, da adressen står i certifikatet |
 | Fjern firewallen midlertidigt (fra konsollen) | `nft delete table inet llm_server` |
@@ -73,7 +79,8 @@ Ny udgivelse: ret `VERSION` og `CHANGELOG.md`, commit og push `main`, og kør `L
 ## Valg
 
 - **Gemma 4 26B A4B (Q4_0, Apache 2.0)**: en MoE-model, hvor kun ca. 3,8 af 25,2 mia. parametre bruges pr. ord, så den kan køre på en ældre CPU uden grafikkort. Filen er lavet af Googles version, der er trænet til 4 bit. Målt til 7-15 sekunder pr. svar på 12 kerner uden AVX2.
-- **Tænkning er slået fra** (`--reasoning off`), fordi den ville gøre hvert svar flere gange langsommere.
+- **Qwen4 35B A3B (Q4_K_M, Apache 2.0)**: kun til natanalysen. Ca. 3 mia. parametre bruges pr. ord.
+- **Tænkning er slået fra** (`--reasoning off`), fordi den ville gøre hvert svar flere gange langsommere. Natanalysen slår den til i sine egne kald.
 
 ## Byg ISO'en
 

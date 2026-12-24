@@ -1,5 +1,5 @@
 #!/bin/bash
-# Installerer en lokal LLM-server på Debian 13: llama.cpp med Gemma 4, https, API-nøgle og firewall.
+# Installerer en lokal LLM-server på Debian 13: llama.cpp med Gemma 4 eller Qwen4, https, API-nøgle og firewall.
 # Køres som root. Kan køres igen: det, der allerede er på plads, springes over. Se README.md.
 set -euo pipefail
 export LC_ALL=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -21,7 +21,9 @@ Brug: ./install.sh [--client ADRESSE[,ADRESSE]] [--admin NET[,NET]] [valg]
 
   --client   maskinen, der må bruge API'et (proxyen)
   --admin    adresser eller net, der må logge ind med SSH
-  --model    26b (kræver 24 GB RAM) eller e4b (mindre reserve, 8 GB RAM). Standard: den største, der er RAM til
+  --model    26b (kræver 24 GB RAM), e4b (mindre reserve, 8 GB RAM) eller qwen4 (til natanalysen, 40 GB RAM).
+             Standard: 26b, hvis der er RAM til den
+  --make-room  er der ikke plads på disken, slettes de andre modeller, før den nye hentes
   --port     API'ets port (standard 8443)
   --cpu      auto (standard) eller avx (byg som til en CPU uden AVX2/FMA)
   --new-key  lav en ny API-nøgle          --new-cert  lav et nyt certifikat
@@ -31,7 +33,7 @@ TXT
 
 # ---------- valg ----------
 LOCK=/run/llm-server-install.lock
-CLIENT= ADMIN= MODEL= PORT= CPU=auto NEW_KEY=0 NEW_CERT=0
+CLIENT= ADMIN= MODEL= PORT= CPU=auto NEW_KEY=0 NEW_CERT=0 MAKE_ROOM=0
 [ "$(id -u)" = 0 ] || { usage; die "skal køres som root"; }
 A_CLIENT= A_ADMIN= A_MODEL= A_PORT=
 while [ $# -gt 0 ]; do
@@ -44,6 +46,7 @@ while [ $# -gt 0 ]; do
     --cpu) CPU=$2; shift 2 ;;
     --new-key) NEW_KEY=1; shift ;;
     --new-cert) NEW_CERT=1; shift ;;
+    --make-room) MAKE_ROOM=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage; die "ukendt valg: $1" ;;
   esac
@@ -59,15 +62,23 @@ if [ -z "$CLIENT" ] && [ -t 0 ]; then read -rp "Proxyens adresse (den eneste, de
 if [ -z "$ADMIN" ] && [ -t 0 ]; then read -rp "Net, der må logge ind med SSH (fx 192.0.2.0/24): " ADMIN; fi
 [ -n "$CLIENT" ] && [ -n "$ADMIN" ] || die "--client og --admin skal angives"
 
+# M_PARTS: filnavn, størrelse og SHA-256 pr. fil. llama.cpp får den første og finder selv resten
 case $MODEL in
   26b) M_REPO=ggml-org/gemma-4-26B-A4B-it-GGUF; M_REV=1ca99aae748b4b01f609fa51eb23682ee5f00b85
-       M_FILE=gemma-4-26B-A4B-it-Q4_0.gguf; M_SIZE=14618145824; M_NAME=gemma-4-26b-a4b; NEED_RAM=24
-       M_SHA=d208665ab1cd3a69f7a9a4bc59430e8448c8093d9b06334f566ac59d6d504a03 ;;
+       M_NAME=gemma-4-26b-a4b; NEED_RAM=24; CTX=16384
+       M_PARTS="gemma-4-26B-A4B-it-Q4_0.gguf 14618145824 d208665ab1cd3a69f7a9a4bc59430e8448c8093d9b06334f566ac59d6d504a03" ;;
   e4b) M_REPO=ggml-org/gemma-4-E4B-it-GGUF; M_REV=8903cb408c7df39cde2ed15fac397e6d7be92951
-       M_FILE=gemma-4-E4B-it-Q4_0.gguf; M_SIZE=4590807392; M_NAME=gemma-4-e4b; NEED_RAM=8
-       M_SHA=a555b900214b477d8880e7832e0b8925e139b0159640036b09fe472b6f2097f2 ;;
-  *) die "--model skal være 26b eller e4b" ;;
+       M_NAME=gemma-4-e4b; NEED_RAM=8; CTX=16384
+       M_PARTS="gemma-4-E4B-it-Q4_0.gguf 4590807392 a555b900214b477d8880e7832e0b8925e139b0159640036b09fe472b6f2097f2" ;;
+  qwen4) M_REPO=ggml-org/Qwen4-35B-A3B-GGUF; M_REV=3491e7cd686ae33d406931faf76db98fc6cb9c06
+       M_NAME=qwen4-35b-a3b; NEED_RAM=40; CTX=32768
+       M_PARTS="Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf 10948032 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
+Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf 27989660224 5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634
+Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf 4897230240 70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7" ;;
+  *) die "--model skal være 26b, e4b eller qwen4" ;;
 esac
+M_FILE=${M_PARTS%% *}
+M_SIZE=$(awk '{s+=$2} END{printf "%.0f", s}' <<<"$M_PARTS")
 [[ $PORT =~ ^[0-9]{1,5}$ ]] && [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65535 ] || die "--port skal være 1024-65535"
 case $CPU in auto|avx) ;; *) die "--cpu skal være auto eller avx" ;; esac
 
@@ -86,9 +97,23 @@ AVX2=$(onoff avx2) FMA=$(onoff fma) BMI2=$(onoff bmi2)
 if has f16c; then F16C=ON; else F16C=OFF; fi
 [ "$RAM" -ge "$NEED_RAM" ] || die "modellen $MODEL kræver $NEED_RAM GB RAM (fandt $RAM GB)"
 mkdir -p "$DATA"
-if [ ! -f "$DATA/models/$M_FILE" ]; then
-  FREE=$(df --output=avail -B1 "$DATA" | tail -n1)
-  [ "$FREE" -gt $((M_SIZE + 6000000000)) ] || die "for lidt diskplads i $DATA: modellen fylder $((M_SIZE / 1000000000)) GB, og der skal være 6 GB til overs"
+# Det, der mangler at blive hentet, og 4 GB til overs. De andre modeller slettes kun med --make-room, og kun når det er nok
+missing() {
+  local f size sha sum=0
+  while read -r f size sha; do
+    [ -f "$DATA/models/$f" ] || sum=$((sum + size - $(stat -c %s "$DATA/models/$f.part" 2>/dev/null || echo 0)))
+  done <<<"$M_PARTS"
+  echo "$sum"
+}
+others() { [ ! -d "$DATA/models" ] || find "$DATA/models" -maxdepth 1 -type f \( -name '*.gguf' -o -name '*.gguf.part' \) -printf '%f %s\n' | awk -v keep="$(awk '{print $1; print $1 ".part"}' <<<"$M_PARTS" | paste -sd' ')" 'BEGIN{n=split(keep,k," "); for(i=1;i<=n;i++) skip[k[i]]=1} !($1 in skip)'; }
+MISSING=$(missing)
+if [ "$MISSING" -gt 0 ]; then
+  FREE=$(df --output=avail -B1 "$DATA" | tail -n1); NEED=$((MISSING + 4000000000))
+  if [ "$FREE" -lt "$NEED" ]; then
+    ROOM=$(others | awk '{s+=$2} END{printf "%.0f", s}')
+    [ $((FREE + ROOM)) -ge "$NEED" ] || die "for lidt diskplads i $DATA: der skal bruges $((NEED / 1000000000)) GB, og der er $((FREE / 1000000000)) GB ledig ($((ROOM / 1000000000)) GB mere uden de andre modeller). Gør disken større"
+    [ "$MAKE_ROOM" = 1 ] || die "for lidt diskplads i $DATA: der skal bruges $((NEED / 1000000000)) GB, og der er $((FREE / 1000000000)) GB ledig. Med --make-room slettes de andre modeller først"
+  fi
 fi
 DEST=$OPT/$(bash "$HERE/build-llama.sh" --name "$AVX2" "$FMA" "$BMI2" "$F16C")
 echo "CPU: $(nproc) kerner, AVX2=$AVX2 FMA=$FMA F16C=$F16C. RAM: $RAM GB. Model: $M_NAME"
@@ -151,7 +176,7 @@ install -d -m 0755 "$OPT" "$DATA" "$DATA/models"
 # Menuen og scriptet selv lægges fast på maskinen, så senere ændringer ikke afhænger af mappen her
 if [ "$HERE" != "$OPT/setup" ]; then
   install -d -m 0755 "$OPT/setup"
-  install -m 0755 "$HERE"/{install.sh,build-llama.sh,prove.py,llm-menu,llm-update} "$OPT/setup/"
+  install -m 0755 "$HERE"/{install.sh,build-llama.sh,prove.py,hunt.py,llm-menu,llm-update} "$OPT/setup/"
   install -m 0644 "$HERE"/{VERSION,REPO,release.pub} "$OPT/setup/"
   install -m 0755 "$HERE/llm-menu" "$HERE/llm-update" /usr/local/sbin/
 fi
@@ -213,16 +238,25 @@ fi
 
 # ---------- 6. modellen ----------
 say "6/9 Henter modellen ($(((M_SIZE + 500000000) / 1000000000)) GB)"
-if [ -f "$DATA/models/$M_FILE" ]; then
+if [ "$MISSING" = 0 ]; then
   echo "allerede hentet og kontrolleret"
 else
-  PART=$DATA/models/$M_FILE.part
-  if [ ! -f "$PART" ] || [ "$(stat -c %s "$PART")" -lt "$M_SIZE" ]; then
-    curl -fL --proto '=https' --proto-redir '=https' --retry 5 --retry-delay 5 -C - -sS -o "$PART" "https://huggingface.co/$M_REPO/resolve/$M_REV/$M_FILE" </dev/null \
-      || die "modellen kunne ikke hentes. Kør scriptet igen: det fortsætter, hvor det slap"
+  if [ "$FREE" -lt "$NEED" ]; then
+    # Tjenesten holder den gamle fil åben, så pladsen bliver først ledig, når den er stoppet
+    systemctl stop "$SVC.service" 2>/dev/null || true
+    others | while read -r f _; do echo "sletter $f for at få plads"; rm -f -- "$DATA/models/$f"; done
   fi
-  echo "$M_SHA  $PART" | sha256sum -c --status || { rm -f -- "$PART"; die "modellens kontrolsum passer ikke; filen er slettet. Kør scriptet igen"; }
-  chmod 0644 "$PART"; mv "$PART" "$DATA/models/$M_FILE"
+  while read -r F SIZE SHA; do
+    [ ! -f "$DATA/models/$F" ] || continue
+    PART=$DATA/models/$F.part
+    if [ ! -f "$PART" ] || [ "$(stat -c %s "$PART")" -lt "$SIZE" ]; then
+      echo "henter $F"
+      curl -fL --proto '=https' --proto-redir '=https' --retry 5 --retry-delay 5 -C - -sS -o "$PART" "https://huggingface.co/$M_REPO/resolve/$M_REV/$F" </dev/null \
+        || die "modellen kunne ikke hentes. Kør scriptet igen: det fortsætter, hvor det slap"
+    fi
+    echo "$SHA  $PART" | sha256sum -c --status || { rm -f -- "$PART"; die "modellens kontrolsum passer ikke; filen er slettet. Kør scriptet igen"; }
+    chmod 0644 "$PART"; mv "$PART" "$DATA/models/$F"
+  done <<<"$M_PARTS"
   echo "kontrolsummen passer"
 fi
 
@@ -257,7 +291,7 @@ User=$SVC_USER
 Group=$SVC_USER
 ExecStart=$DEST/llama-server --model $DATA/models/$M_FILE --alias $M_NAME --host 0.0.0.0 --port $PORT \\
   --api-key-file $ETC/api-key --ssl-key-file $ETC/key.pem --ssl-cert-file $ETC/cert.pem \\
-  --offline --no-ui --no-slots --parallel 1 --ctx-size 16384 --threads $(nproc) --cache-ram 1024 --reasoning off --load-mode mmap+mlock
+  --offline --no-ui --no-slots --parallel 1 --ctx-size $CTX --threads $(nproc) --cache-ram 1024 --reasoning off --load-mode mmap+mlock
 Restart=on-failure
 RestartSec=10
 TimeoutStartSec=15min
