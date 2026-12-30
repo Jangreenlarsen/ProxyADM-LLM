@@ -1,5 +1,9 @@
 # Ændringer
 
+## 0.7.0 (2026-12-30)
+
+- ProxyADM kan få serveren til at hente en ny model fra Hugging Face ud fra adressen på en `.gguf`-fil, også delte modeller. Størrelse og SHA-256 slås op, en afbrudt hentning fortsætter, og RAM og diskplads tjekkes først. Hentede modeller kan bruges og slettes som de andre.
+
 ## 0.6.0 (2026-12-30)
 
 - ProxyADM kan skifte model og slette modeller, der ikke er i brug. Kun de tre modeller i kataloget; en root-enhed kontrollerer bestillingen igen og udfører den.

@@ -11,10 +11,12 @@ Nøgle og certifikat får tjenesten af systemd (LoadCredential).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import http.server
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -28,8 +30,18 @@ TIMEOUT = 10                    # sekunder pr. forbindelse; en klient, der tier,
 MIN_KEY = 32
 REQUEST_FILE = "run/llm-manage/request.json"            # tjenestens RuntimeDirectory; llm-action.path holder øje
 ACTION_FILE = "var/lib/llm-server-action/action.json"   # skrevet af root, læst af alle
-ACTIONS = ("use", "delete")
+REGISTRY_FILE = "var/lib/llm-server-action/models.json"   # modeller hentet udefra; skrevet af root, læst af alle
+ACTIONS = ("use", "delete", "add")
 MAX_BODY = 1024
+MAX_PARTS = 50
+CTX = 16384                     # kontekst for modeller uden for kataloget
+KEY_RE = re.compile(r"c[0-9a-f]{10}")
+NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+FILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,150}\.gguf")
+SHA_RE = re.compile(r"[0-9a-f]{64}")
+_PART = r"[A-Za-z0-9][A-Za-z0-9._-]{0,150}"
+# Kun filer på huggingface.co: <udgiver>/<repo>/resolve|blob/<gren eller commit>/<sti>.gguf
+HF_URL = re.compile(rf"https://huggingface\.co/({_PART})/({_PART})/(?:resolve|blob)/({_PART})/((?:{_PART}/){{0,4}}{_PART}\.gguf)(?:\?download=true)?")
 # Modellerne, install.sh kan hente. En test holder navne, filer og størrelser lig install.sh
 CATALOG = {
     "26b": {"name": "gemma-4-26b-a4b", "ram_gb": 24, "parts": (("gemma-4-26B-A4B-it-Q4_0.gguf", 14618145824),)},
@@ -85,15 +97,52 @@ def size_of(path: Path) -> int:
         return 0
 
 
-def catalog(folder: Path, active: str) -> list[dict]:
-    """Hver model i kataloget: hentet, delvist hentet og i brug."""
+def valid_entry(e) -> bool:
+    """En post i modelregistret. Filen skrives af root, men navnene ender i en tjenestes ExecStart, så de kontrolleres ved hver læsning."""
+    try:
+        return bool(NAME_RE.fullmatch(e["name"])) and type(e["ram_gb"]) is int and 0 < e["ram_gb"] < 10_000 and 0 < len(e["parts"]) <= MAX_PARTS \
+            and all(len(p) == 3 and FILE_RE.fullmatch(p[0]) and type(p[1]) is int and p[1] > 0 and SHA_RE.fullmatch(p[2]) for p in e["parts"])
+    except (KeyError, TypeError):
+        return False
+
+
+def registry(root: str | Path = "/") -> dict:
+    try:
+        data = json.loads(read(Path(root) / REGISTRY_FILE) or "{}")
+    except (ValueError, RecursionError):
+        return {}
+    return {k: e for k, e in data.items() if KEY_RE.fullmatch(k) and valid_entry(e)} if isinstance(data, dict) else {}
+
+
+def known(root: str | Path = "/") -> dict:
+    """Kataloget og de hentede modeller."""
+    return {**CATALOG, **registry(root)}
+
+
+def url_key(url: str) -> str:
+    """Nøglen for en hentet model ud fra adressen; '' hvis adressen ikke er en .gguf på huggingface.co."""
+    found = HF_URL.fullmatch(url) if isinstance(url, str) else None
+    if not found or ".." in url:
+        return ""
+    return "c" + hashlib.sha256("/".join(found.groups()).encode()).hexdigest()[:10]
+
+
+def model_spec(key: str, root: str = "/") -> str:
+    """En hentet model til install.sh: «navn ram kontekst», derefter «fil størrelse sha256» pr. fil. '' hvis den ikke findes."""
+    e = registry(root).get(key)
+    return "\n".join([f"{e['name']} {e['ram_gb']} {CTX}", *(f"{f} {size} {sha}" for f, size, sha in e["parts"])]) if e else ""
+
+
+def catalog(folder: Path, active: str, models_: dict | None = None) -> list[dict]:
+    """Hver model i kataloget og registret: hentet, delvist hentet og i brug."""
     out = []
-    for key, c in CATALOG.items():
-        whole = [(folder / f).is_file() for f, _size in c["parts"]]
-        started = any((folder / f"{f}.part").is_file() for f, _size in c["parts"])
-        got = sum(size_of(folder / f) or size_of(folder / f"{f}.part") for f, _size in c["parts"])
-        out.append({"key": key, "name": c["name"], "ram_gb": c["ram_gb"], "bytes": sum(size for _f, size in c["parts"]),
-                    "have": all(whole), "partial": not all(whole) and (started or any(whole)), "active": c["name"] == active, "got": got})
+    for key, c in (models_ or CATALOG).items():
+        whole = [(folder / f).is_file() for f, *_ in c["parts"]]
+        started = any((folder / f"{f}.part").is_file() for f, *_ in c["parts"])
+        got = sum(size_of(folder / f) or size_of(folder / f"{f}.part") for f, *_ in c["parts"])
+        out.append({"key": key, "name": c["name"], "ram_gb": c["ram_gb"], "bytes": sum(p[1] for p in c["parts"]), "custom": key not in CATALOG,
+                    "have": all(whole), "partial": not all(whole) and (started or any(whole) or key not in CATALOG),
+                    "active": c["name"] == active, "got": got})
     return out
 
 
@@ -140,15 +189,23 @@ def order(raw: bytes, root: str = "/", state=unit_state) -> dict:
         d = json.loads(raw)
     except (ValueError, RecursionError):
         raise Refused(400, "bestillingen kan ikke læses") from None
-    if not isinstance(d, dict) or set(d) != {"action", "model"} or d["action"] not in ACTIONS or not isinstance(d["model"], str) or d["model"] not in CATALOG:
-        raise Refused(400, "ukendt handling eller model")
     top = Path(root)
+    every = known(root)
+    if isinstance(d, dict) and set(d) == {"action", "url"} and d["action"] == "add":
+        if not url_key(d["url"]):
+            raise Refused(400, "adressen skal være en .gguf-fil på huggingface.co (…/resolve/… eller …/blob/…)")
+        d = {"action": "add", "model": url_key(d["url"]), "url": d["url"]}
+    elif not isinstance(d, dict) or set(d) != {"action", "model"} or d["action"] not in ("use", "delete") or not isinstance(d["model"], str) \
+            or d["model"] not in every:
+        raise Refused(400, "ukendt handling eller model")
     path = top / REQUEST_FILE
     if path.exists() or (last_action(root, state) or {}).get("state") == "running":
         raise Refused(409, "en anden ændring er i gang; vent til den er færdig")
     if state("llm-hunt.service") in ("active", "activating"):
         raise Refused(409, "natanalysens prøve kører på LLM-serveren; stop den i menuen først")
-    entry = next(c for c in catalog(top / MODEL_DIR, unit_value(read(top / UNIT_FILE), "--alias")) if c["key"] == d["model"])
+    entry = next((c for c in catalog(top / MODEL_DIR, unit_value(read(top / UNIT_FILE), "--alias"), every) if c["key"] == d["model"]), None)
+    if d["action"] == "add" and entry and entry["have"]:
+        raise Refused(409, "modellen ligger allerede på serveren")
     if d["action"] == "delete" and entry["active"]:
         raise Refused(409, "modellen er i brug og kan ikke slettes; skift model først")
     if d["action"] == "delete" and not (entry["have"] or entry["partial"]):
@@ -200,7 +257,7 @@ def status(api_port: int, cafile: str, root: str = "/", service=service_state, a
         "model_file": Path(unit_value(unit, "--model")).name,
         "context": int(unit_value(unit, "--ctx-size") or 0),
         "models": models(top / MODEL_DIR),
-        "catalog": catalog(top / MODEL_DIR, unit_value(unit, "--alias")),
+        "catalog": catalog(top / MODEL_DIR, unit_value(unit, "--alias"), known(root)),
         "action": last_action(root),
         "disk": space,
         "ram": meminfo(read(top / "proc/meminfo")),
@@ -283,9 +340,18 @@ class Server(http.server.ThreadingHTTPServer):
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", type=int, required=True)
-    ap.add_argument("--api-port", type=int, required=True)
+    ap.add_argument("--port", type=int)
+    ap.add_argument("--api-port", type=int)
+    ap.add_argument("--model-spec", help="udskriv en hentet models filer (til install.sh)")
     a = ap.parse_args()
+    if a.model_spec is not None:
+        spec = model_spec(a.model_spec)
+        if not spec:
+            raise SystemExit(1)
+        print(spec)
+        return
+    if a.port is None or a.api_port is None:
+        ap.error("--port og --api-port skal angives")
     cred = Path(os.environ["CREDENTIALS_DIRECTORY"])
     key = (cred / "key").read_text(encoding="utf-8").strip()
     if len(key) < MIN_KEY:

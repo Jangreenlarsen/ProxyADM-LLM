@@ -8,13 +8,18 @@ kontroller gælder som i menuen.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
+import math
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 try:
@@ -27,9 +32,13 @@ import manage as m                                               # noqa: E402
 
 INSTALL = "opt/llm-server/setup/install.sh"
 LOCK = "run/llm-server-install.lock"                            # samme lås som install.sh
+HF = "https://huggingface.co"
+MAX_ANSWER = 4_000_000                                          # svaret fra Hugging Faces API
+SPARE = 4_000_000_000                                           # diskplads, der skal være til overs; som install.sh
+SPLIT = re.compile(r"(.+)-(\d{5})-of-(\d{5})\.gguf")
 
 
-def read_request(path: Path) -> dict | None:
+def read_request(path: Path, every: dict) -> dict | None:
     """Bestillingen, hvis den er gyldig. Kaldet fjerner den ikke."""
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
@@ -41,7 +50,12 @@ def read_request(path: Path) -> dict | None:
         d = json.loads(raw) if len(raw) <= m.MAX_BODY else None
     except (ValueError, RecursionError):
         return None
-    if not isinstance(d, dict) or d.get("action") not in m.ACTIONS or not isinstance(d.get("model"), str) or d["model"] not in m.CATALOG:
+    if not isinstance(d, dict) or d.get("action") not in m.ACTIONS:
+        return None
+    if d["action"] == "add":                       # nøglen regnes ud fra adressen; bestillingens egen bruges ikke
+        key = m.url_key(d.get("url"))
+        return {"action": "add", "model": key, "url": d["url"]} if key else None
+    if not isinstance(d.get("model"), str) or d["model"] not in every:
         return None
     return {"action": d["action"], "model": d["model"]}
 
@@ -89,7 +103,7 @@ def why(output: str) -> str:
 
 def active_key(root: Path) -> str | None:
     name = m.unit_value(m.read(root / m.UNIT_FILE), "--alias")
-    return next((k for k, c in m.CATALOG.items() if c["name"] == name), None)
+    return next((k for k, c in m.known(root).items() if c["name"] == name), None)
 
 
 def use(root: Path, model: str, run, state) -> str | None:
@@ -127,21 +141,153 @@ def remove(root: Path, model: str) -> str | None:
     if active_key(root) == model:
         return "modellen er i brug og kan ikke slettes"
     folder = root / m.MODEL_DIR
-    for name, _size in m.CATALOG[model]["parts"]:            # kun navne fra kataloget, aldrig fra bestillingen
+    for name, *_ in m.known(root)[model]["parts"]:             # kun navne fra kataloget og registret, aldrig fra bestillingen
         for path in (folder / name, folder / f"{name}.part"):
             try:
                 path.unlink(missing_ok=True)
             except OSError as exc:
                 return f"filen kunne ikke slettes ({exc.strerror})"
+    if model not in m.CATALOG:
+        register(root, model, None)
     return None
 
 
-def main(root: str = "/", run=shell, state=m.unit_state, now=time.time, lock=install_lock) -> int:
+# ---------- hent en model fra Hugging Face ----------
+
+class Problem(Exception):
+    """Tekst til portalen."""
+
+
+def register(root: Path, key: str, entry: dict | None) -> None:
+    """Skriv (eller fjern) en post i modelregistret."""
+    data = m.registry(root)
+    data.pop(key, None)
+    if entry is not None:
+        data[key] = entry
+    path = root / m.REGISTRY_FILE
+    staged = path.with_suffix(".new")
+    staged.write_text(json.dumps(data), encoding="utf-8")
+    os.chmod(staged, 0o644)
+    os.replace(staged, path)
+
+
+def hf_json(url: str):
+    try:
+        with urllib.request.urlopen(url, timeout=30) as res:            # noqa: S310 (altid HF + kontrollerede dele)
+            return json.loads(res.read(MAX_ANSWER))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403, 404):
+            raise Problem("modellen findes ikke, eller kræver login hos Hugging Face; kun offentlige modeller kan hentes") from None
+        raise Problem(f"Hugging Face svarede med fejl {exc.code}") from None
+    except (OSError, ValueError, RecursionError):
+        raise Problem("Hugging Face kunne ikke spørges; har LLM-serveren internet?") from None
+
+
+def model_name(file: str, key: str, every: dict) -> str:
+    """Navnet, modellen kører under (--alias): ud af filnavnet og entydigt."""
+    split = SPLIT.fullmatch(file)
+    stem = split.group(1) if split else file[:-len(".gguf")]
+    name = re.sub(r"[^a-z0-9._-]+", "-", stem.lower()).strip("-._")[:56] or key
+    taken = {e["name"] for k, e in every.items() if k != key}
+    return f"{name}-{key[1:5]}" if name in taken else name
+
+
+def entry_for(root: Path, key: str, files: list, source: dict | None) -> dict:
+    """Posten til registret ud af (fil, størrelse, sha256); Problem, hvis den ikke kan bruges på denne server."""
+    every = m.known(root)
+    for other, e in every.items():
+        same = {f for f, *_ in e["parts"]} & {f for f, *_ in files}
+        if other != key and same:
+            raise Problem(f"filen {sorted(same)[0]} findes allerede som modellen {e['name']}")
+    total = sum(size for _f, size, _s in files)
+    need = math.ceil(total * 1.1 / 1e9) + 3               # modellen låses i hukommelsen; plus kontekst og system
+    have = (m.meminfo(m.read(root / "proc/meminfo"))["total"] or 0) // 1_000_000_000
+    if need > have:
+        raise Problem(f"modellen kræver ca. {need} GB RAM; serveren har {have} GB")
+    entry = {"name": model_name(files[0][0], key, every), "ram_gb": need, "parts": [list(f) for f in files], "source": source}
+    if not m.valid_entry(entry):
+        raise Problem("filerne har navne eller størrelser, der ikke kan bruges")
+    return entry
+
+
+def lookup(root: Path, url: str, key: str, get=hf_json) -> dict:
+    """Slå filen (og de øvrige dele af en delt model) op hos Hugging Face: commit, størrelse og SHA-256."""
+    org, repo, rev, path = m.HF_URL.fullmatch(url).groups()
+    info = get(f"{HF}/api/models/{org}/{repo}/revision/{rev}")
+    commit = info.get("sha") if isinstance(info, dict) else None
+    if not (isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit)):
+        raise Problem("Hugging Faces svar kan ikke læses")
+    folder, _, name = path.rpartition("/")
+    tree = get(f"{HF}/api/models/{org}/{repo}/tree/{commit}" + (f"/{folder}" if folder else ""))
+    found = {t["path"]: t for t in (tree if isinstance(tree, list) else []) if isinstance(t, dict) and isinstance(t.get("path"), str)}
+    split = SPLIT.fullmatch(name)
+    count = int(split.group(3)) if split else 1
+    if not 0 < count <= m.MAX_PARTS:
+        raise Problem("modellen har for mange dele")
+    names = [f"{split.group(1)}-{i:05d}-of-{split.group(3)}.gguf" for i in range(1, count + 1)] if split else [name]
+    files = []
+    for n in names:
+        lfs = found.get(f"{folder}/{n}" if folder else n, {}).get("lfs")
+        if not (isinstance(lfs, dict) and isinstance(lfs.get("oid"), str) and m.SHA_RE.fullmatch(lfs["oid"]) and type(lfs.get("size")) is int):
+            raise Problem(f"{n} findes ikke i modellens filer, eller har ingen kontrolsum")
+        files.append((n, lfs["size"], lfs["oid"]))
+    return entry_for(root, key, files, {"repo": f"{org}/{repo}", "commit": commit, "folder": folder})
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def missing_bytes(folder: Path, parts: list) -> int:
+    return sum(max(size - m.size_of(folder / f"{f}.part"), 0) for f, size, _s in parts if not (folder / f).is_file())
+
+
+def download(root: Path, key: str, entry: dict, run) -> None:
+    """Hent de filer, der mangler, med fortsættelse og kontrolsum. En afbrudt hentning ligger som .part til næste gang."""
+    folder, src = root / m.MODEL_DIR, entry["source"]
+    free, need = shutil.disk_usage(folder).free, missing_bytes(folder, entry["parts"]) + SPARE
+    if free < need:
+        raise Problem(f"for lidt diskplads: der skal bruges {need // 10**9} GB, og der er {free // 10**9} GB ledig. Slet en model først")
+    register(root, key, entry)                  # før hentningen, så portalen viser fremgangen
+    for name, size, digest in entry["parts"]:
+        if (folder / name).is_file():
+            continue
+        part = folder / f"{name}.part"
+        if not part.is_file() or part.stat().st_size < size:
+            sub = f"{src['folder']}/{name}" if src["folder"] else name
+            code, _out = run(["curl", "-fL", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "30", "--speed-limit", "1000",
+                              "--speed-time", "300", "--retry", "5", "--retry-delay", "5", "-C", "-", "-sS", "-o", str(part),
+                              f"{HF}/{src['repo']}/resolve/{src['commit']}/{sub}"])
+            if code:
+                raise Problem(f"{name} kunne ikke hentes; bestil den igen, så fortsætter hentningen, hvor den slap")
+        if sha256(part) != digest:
+            part.unlink()
+            raise Problem(f"kontrolsummen for {name} passer ikke; filen er slettet")
+        os.chmod(part, 0o644)
+        os.replace(part, folder / name)
+
+
+def add(root: Path, url: str, model: str, run, get=hf_json, lock=install_lock) -> str | None:
+    with lock(root) as free:
+        if not free:
+            return "en anden ændring er i gang på LLM-serveren; prøv igen, når den er færdig"
+        try:
+            download(root, model, m.registry(root).get(model) or lookup(root, url, model, get), run)
+        except Problem as exc:
+            return str(exc)
+    return None
+
+
+def main(root: str = "/", run=shell, state=m.unit_state, now=time.time, lock=install_lock, get=hf_json) -> int:
     top = Path(root)
-    req = read_request(top / m.REQUEST_FILE)
+    req = read_request(top / m.REQUEST_FILE, m.known(root))
     try:
         if req is not None:
-            job = {"state": "running", **req, "started": now()}
+            job = {"state": "running", "action": req["action"], "model": req["model"], "started": now()}
             save(top, job)              # før bestillingen fjernes, så den aldrig ser færdig ud imellem
     finally:
         clear_request(top / m.REQUEST_FILE)
@@ -153,6 +299,8 @@ def main(root: str = "/", run=shell, state=m.unit_state, now=time.time, lock=ins
             error = "natanalysens prøve kører på LLM-serveren; stop den i menuen først"
         elif req["action"] == "use":
             error = use(top, req["model"], run, state)
+        elif req["action"] == "add":
+            error = add(top, req["url"], req["model"], run, get, lock)
         else:
             error = delete(top, req["model"], lock)
     except BaseException:

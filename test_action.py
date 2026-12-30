@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import json
 import re
 import tempfile
@@ -169,6 +170,96 @@ class Action(Base):
             self.assertFalse((self.root / m.ACTION_FILE).exists())
             self.assertFalse((self.root / m.REQUEST_FILE).exists())
         self.assertEqual(self.calls, [])
+
+
+URL = "https://huggingface.co/org/repo/resolve/main/sub/My_Model-Q4-00001-of-00002.gguf"
+BODY = (b"GGUF-del-1", b"GGUF-del-to")
+PARTS = tuple(f"My_Model-Q4-{i:05d}-of-00002.gguf" for i in (1, 2))
+
+
+def hugging(url, body=BODY):
+    """Hugging Faces to svar for en delt model i en undermappe."""
+    if "/revision/" in url:
+        return {"sha": "a" * 40}
+    return [{"type": "file", "path": f"sub/{n}", "lfs": {"oid": hashlib.sha256(b).hexdigest(), "size": len(b)}} for n, b in zip(PARTS, body)]
+
+
+class Add(Base):
+    def setUp(self):
+        super().setUp()
+        (self.root / "proc").mkdir()
+        (self.root / "proc/meminfo").write_text("MemTotal: 64000000 kB\n", encoding="utf-8")
+        self.key = m.url_key(URL)
+
+    def curl(self, args):
+        self.calls.append(args[-1])
+        out = Path(args[args.index("-o") + 1])
+        out.write_bytes(BODY[PARTS.index(out.name[:-len(".part")])])
+        return 0, ""
+
+    def add(self, run=None, get=hugging, url=URL):
+        self.request(json.dumps({"action": "add", "model": "c0000000000", "url": url}))
+        a.main(str(self.root), run or self.curl, self.state, lambda: 5.0, get=get)
+        return self.done()
+
+    def test_every_part_is_fetched_checked_and_registered(self):
+        done = self.add()
+        self.assertEqual((done["state"], done["model"]), ("ok", self.key))          # nøglen kommer af adressen, ikke af bestillingen
+        self.assertEqual(self.calls, [f"https://huggingface.co/org/repo/resolve/{'a' * 40}/sub/{n}" for n in PARTS])
+        self.assertTrue(set(PARTS) <= set(self.files()))
+        entry = next(c for c in m.catalog(self.root / m.MODEL_DIR, "gemma-4-26b-a4b", m.known(self.root)) if c["key"] == self.key)
+        self.assertEqual((entry["name"], entry["ram_gb"], entry["have"], entry["partial"], entry["custom"]), ("my_model-q4", 4, True, False, True))
+        self.assertEqual(m.model_spec(self.key, str(self.root)).splitlines()[:2],
+                         ["my_model-q4 4 16384", f"{PARTS[0]} {len(BODY[0])} {hashlib.sha256(BODY[0]).hexdigest()}"])
+
+    def test_a_broken_download_can_be_resumed_and_shows_as_partial(self):
+        done = self.add(lambda args: (22, "curl: fejl"))
+        self.assertEqual(done["state"], "failed")
+        self.assertIn("fortsætter", done["error"])
+        entry = next(c for c in m.catalog(self.root / m.MODEL_DIR, "x", m.known(self.root)) if c["key"] == self.key)
+        self.assertEqual((entry["have"], entry["partial"]), (False, True))
+        self.assertEqual(self.add(get=lambda url: self.fail("posten findes; der spørges ikke igen"))["state"], "ok")
+
+    def test_a_wrong_checksum_deletes_the_file(self):
+        done = self.add(get=lambda url: hugging(url, (b"GGUF-noget-", BODY[1])))
+        self.assertEqual(done["state"], "failed")
+        self.assertIn("kontrolsummen", done["error"])
+        self.assertNotIn(PARTS[0] + ".part", self.files())
+        self.assertNotIn(PARTS[0], self.files())
+
+    def test_what_is_not_fetched(self):
+        cases = [(lambda u: {"sha": "x"}, "kan ikke læses"),
+                 (lambda u: hugging(u) if "/revision/" in u else [], "findes ikke"),
+                 (lambda u: hugging(u) if "/revision/" in u else [{**t, "lfs": {"oid": t["lfs"]["oid"], "size": 10**11}} for t in hugging(u)], "GB RAM")]
+        for get, text in cases:
+            done = self.add(get=get)
+            self.assertEqual(done["state"], "failed", text)
+            self.assertIn(text, done["error"])
+        self.assertEqual((self.calls, m.registry(self.root)), ([], {}))
+
+    def test_only_gguf_files_on_hugging_face(self):
+        for url in ("http://huggingface.co/o/r/resolve/main/a.gguf", "https://example.org/o/r/resolve/main/a.gguf", "https://huggingface.co/o/r/resolve/main/a.bin",
+                    "https://huggingface.co/o/r/resolve/main/../../a.gguf", "https://huggingface.co/o/r/resolve/main/a.gguf?x=1", "https://huggingface.co.example.org/o/r/resolve/main/a.gguf"):
+            self.assertEqual(m.url_key(url), "", url)
+            with self.assertRaises(m.Refused, msg=url):
+                m.order(json.dumps({"action": "add", "url": url}).encode(), str(self.root), self.state)
+        self.assertEqual(m.url_key(URL.replace("/resolve/", "/blob/") + "?download=true"), self.key)
+
+    def test_an_added_model_can_be_used_and_deleted(self):
+        self.add()
+        self.assertEqual(m.order(json.dumps({"action": "use", "model": self.key}).encode(), str(self.root), self.state)["model"], self.key)
+        (self.root / m.REQUEST_FILE).unlink()
+        self.request(json.dumps({"action": "delete", "model": self.key}))
+        a.main(str(self.root), self.curl, self.state, lambda: 6.0)
+        self.assertEqual(self.done()["state"], "ok")
+        self.assertEqual((m.registry(self.root), [f for f in self.files() if f.startswith("My_")]), ({}, []))
+
+    def test_a_tampered_registry_entry_is_ignored(self):
+        good = {"name": "ok", "ram_gb": 4, "parts": [["a.gguf", 1, "0" * 64]]}
+        bad = [{**good, "name": "a b"}, {**good, "name": "a\nExecStart=x"}, {**good, "parts": [["../a.gguf", 1, "0" * 64]]}, {**good, "ram_gb": "4"}, []]
+        data = {f"c{i:010d}": e for i, e in enumerate(bad)}
+        (self.root / m.REGISTRY_FILE).write_text(json.dumps({**data, "c1111111111": good, "26b": good}), encoding="utf-8")
+        self.assertEqual(list(m.registry(self.root)), ["c1111111111"])
 
 
 if __name__ == "__main__":

@@ -79,6 +79,10 @@ case $MODEL in
        M_PARTS="Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf 10948032 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
 Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf 27989660224 5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634
 Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf 4897230240 70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7" ;;
+  # En model hentet udefra (ProxyADM): filerne og navnet står i modelregistret, og filerne ligger allerede på disken
+  c[0-9a-f]*) spec=$(python3 -I "$HERE/manage.py" --model-spec "$MODEL") || die "den hentede model $MODEL findes ikke længere; vælg en anden med --model"
+       read -r M_NAME NEED_RAM CTX <<<"${spec%%$'\n'*}"; M_REPO=; M_REV=
+       M_PARTS=${spec#*$'\n'} ;;
   *) die "--model skal være 26b, e4b eller qwen4" ;;
 esac
 M_FILE=${M_PARTS%% *}
@@ -112,6 +116,7 @@ missing() {
 }
 others() { [ ! -d "$DATA/models" ] || find "$DATA/models" -maxdepth 1 -type f \( -name '*.gguf' -o -name '*.gguf.part' \) -printf '%f %s\n' | awk -v keep="$(awk '{print $1; print $1 ".part"}' <<<"$M_PARTS" | paste -sd' ')" 'BEGIN{n=split(keep,k," "); for(i=1;i<=n;i++) skip[k[i]]=1} !($1 in skip)'; }
 MISSING=$(missing)
+[ -n "$M_REPO" ] || [ "$MISSING" = 0 ] || die "modellens filer mangler; hent den igen fra ProxyADM"
 if [ "$MISSING" -gt 0 ]; then
   FREE=$(df --output=avail -B1 "$DATA" | tail -n1); NEED=$((MISSING + 4000000000))
   if [ "$FREE" -lt "$NEED" ]; then

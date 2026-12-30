@@ -75,6 +75,8 @@ Fra version 0.5.0 kan proxyen spørge serveren om dens tilstand (model, modelfil
 
 Fra version 0.6.0 kan modellen også skiftes og ubrugte modeller slettes fra samme side. En stor model hentes i baggrunden; den gamle kører, til den nye er hentet og kontrolleret. Er der ikke plads, slettes intet af sig selv: slet en model først.
 
+Fra version 0.7.0 kan serveren desuden hente en ny model fra Hugging Face: indsæt adressen på en `.gguf`-fil i ProxyADM. Størrelse og SHA-256 slås op hos Hugging Face, og alle dele af en delt model hentes. Modellen skal kunne ligge i hukommelsen (fil × 1,1 + 3 GB), og llama.cpp i denne version skal kende den; kan den ikke startes, sættes den gamle tilbage. Hentede modeller får konteksten 16384 og vælges med *Brug* som de andre.
+
 ## Sådan er den beskyttet
 
 - llama.cpp bygges fra en bestemt commit af en bruger uden rettigheder, uden webside og værktøjer. Modelfilens SHA-256 kontrolleres.
@@ -82,7 +84,7 @@ Fra version 0.6.0 kan modellen også skiftes og ubrugte modeller slettes fra sam
 - Firewallen lukker for alt andet end SSH fra admin-nettet og API'et fra proxyen. Tjenestens bruger kan ikke åbne forbindelser ud; det håndhæves både i nftables og i systemd.
 - `/health` svarer uden nøgle, men kun til proxyen og maskinen selv.
 - Administrationstjenesten kører som sin egen bruger uden rettigheder, kræver sin egen nøgle og nås kun af proxyen; den kan ikke selv åbne forbindelser ud.
-- Den kan kun bestille «brug model» og «slet model» for modellerne i kataloget. En root-enhed (`action.py`) kontrollerer bestillingen igen. En overtaget proxy kan altså skifte og slette disse modeller, men ikke lægge egne filer på serveren.
+- Den kan kun bestille «brug model», «slet model» og «hent model» fra huggingface.co. En root-enhed (`action.py`) kontrollerer bestillingen igen, og filerne hentes over https med kontrolsum. Der hentes fra alle udgivere (et bevidst valg), så en overtaget proxy kan lægge en hvilken som helst offentlig modelfil på serveren; modellen kører stadig uden rettigheder og uden net ud.
 
 ## Valg
 
