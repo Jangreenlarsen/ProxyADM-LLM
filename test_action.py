@@ -220,6 +220,18 @@ class Add(Base):
         self.assertEqual((entry["have"], entry["partial"]), (False, True))
         self.assertEqual(self.add(get=lambda url: self.fail("posten findes; der spørges ikke igen"))["state"], "ok")
 
+    def test_using_a_half_fetched_model_finishes_the_download_first(self):
+        self.add(lambda args: (22, ""))
+
+        def run(args):
+            if args[0] == "curl":
+                return self.curl(args)
+            self.calls.append("install " + args[-1])
+            return 0, ""
+        self.request(json.dumps({"action": "use", "model": self.key}))
+        a.main(str(self.root), run, self.state, lambda: 7.0)
+        self.assertEqual((self.done()["state"], self.calls[-1], len(self.calls)), ("ok", "install " + self.key, 3))
+
     def test_a_wrong_checksum_deletes_the_file(self):
         done = self.add(get=lambda url: hugging(url, (b"GGUF-noget-", BODY[1])))
         self.assertEqual(done["state"], "failed")

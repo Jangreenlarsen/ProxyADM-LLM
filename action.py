@@ -106,8 +106,17 @@ def active_key(root: Path) -> str | None:
     return next((k for k, c in m.known(root).items() if c["name"] == name), None)
 
 
-def use(root: Path, model: str, run, state) -> str | None:
+def use(root: Path, model: str, run, state, lock=None) -> str | None:
     """Skift model. → fejltekst eller None. Kan den nye ikke tages i brug, sættes den gamle tilbage."""
+    entry = m.registry(root).get(model)
+    if entry and not all((root / m.MODEL_DIR / f).is_file() for f, *_ in entry["parts"]):     # en afbrudt hentning gøres færdig
+        with (lock or install_lock)(root) as free:
+            if not free:
+                return "en anden ændring er i gang på LLM-serveren; prøv igen, når den er færdig"
+            try:
+                download(root, model, entry, run)
+            except Problem as exc:
+                return str(exc)
     before = active_key(root)
     code, output = run(["/bin/bash", str(root / INSTALL), "--model", model])
     if code == 0:
@@ -298,7 +307,7 @@ def main(root: str = "/", run=shell, state=m.unit_state, now=time.time, lock=ins
         if state("llm-hunt.service") in ("active", "activating"):
             error = "natanalysens prøve kører på LLM-serveren; stop den i menuen først"
         elif req["action"] == "use":
-            error = use(top, req["model"], run, state)
+            error = use(top, req["model"], run, state, lock)
         elif req["action"] == "add":
             error = add(top, req["url"], req["model"], run, get, lock)
         else:
