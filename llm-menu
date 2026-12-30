@@ -37,6 +37,7 @@ status() {
   health=$(curl -s -m 5 --cacert "$ETC/cert.pem" "https://127.0.0.1:$(saved PORT)/health" | grep -q '"ok"' && echo "svarer" || echo "svarer ikke (indlæser måske modellen)")
   msg "Version:       $(head -n1 "$SETUP/VERSION")
 Tjeneste:      $(systemctl is-active llm-server), API'et $health
+Status til ProxyADM: $(systemctl is-active llm-manage), port 8444
 Firewall:      $(nft list table inet llm_server >/dev/null 2>&1 && echo aktiv || echo 'IKKE AKTIV')
 
 Adresse:       $(addresses)
@@ -54,6 +55,19 @@ show_key() {
   clear
   echo "API-nøglen (hemmelig). Den skal bruges i ProxyADM:"; echo
   cat "$ETC/api-key"
+  pause; printf '\033[3J'; clear
+}
+
+manage_key() {
+  local pick
+  pick=$(whiptail --title "$TITLE" --ok-button Vælg --cancel-button Tilbage --menu "Nøglen, ProxyADM bruger til at se serverens tilstand (port 8444). Den kan ikke bruge modellen." 13 76 2 \
+    1 "Vis den" 2 "Lav en ny" 3>&1 1>&2 2>&3) || return
+  if [ "$pick" = 2 ]; then
+    yes_no "Lav en ny administrationsnøgle?\n\nDen gamle holder op med at virke, og den nye skal lægges ind i ProxyADM." && change --new-manage-key || return
+  fi
+  clear
+  echo "Administrationsnøglen (hemmelig). Læg den ind i ProxyADM under Administration > LLM-server:"; echo
+  cat "$ETC/manage-key"
   pause; printf '\033[3J'; clear
 }
 
@@ -120,7 +134,7 @@ show_log() { clear; journalctl -u llm-server -n 200 --no-pager -o short-iso | le
 
 while :; do
   ready || { clear; exit 0; }
-  choice=$(whiptail --title "$TITLE" --ok-button Vælg --cancel-button Afslut --menu "API: $(addresses) port $(saved PORT)" 22 76 13 \
+  choice=$(whiptail --title "$TITLE" --ok-button Vælg --cancel-button Afslut --menu "API: $(addresses) port $(saved PORT)" 23 76 14 \
     1 "Status" \
     2 "Vis API-nøglen" \
     3 "Lav en ny API-nøgle" \
@@ -133,7 +147,8 @@ while :; do
     10 "Prøv API'et" \
     11 "Vis loggen" \
     12 "Søg efter opdatering" \
-    13 "Prøv natanalysen" 3>&1 1>&2 2>&3) || { clear; exit 0; }
+    13 "Prøv natanalysen" \
+    14 "Nøglen til status i ProxyADM" 3>&1 1>&2 2>&3) || { clear; exit 0; }
   case $choice in
     1) status ;;
     2) show_key ;;
@@ -148,5 +163,6 @@ while :; do
     11) show_log ;;
     12) update ;;
     13) hunt ;;
+    14) manage_key ;;
   esac
 done

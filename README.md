@@ -69,12 +69,17 @@ Vælg *Søg efter opdatering* i menuen. Serveren henter den nyeste udgivelse fra
 
 Ny udgivelse: ret `VERSION` og `CHANGELOG.md`, commit og push `main`, og kør `LLM_SIGN_KEY=<nøgle> bash release.sh --publish` på udviklingsmaskinen.
 
+## Status i ProxyADM
+
+Fra version 0.5.0 kan proxyen spørge serveren om dens tilstand (model, modelfiler, disk, hukommelse og om API'et svarer). Opdatér serveren i menuen, vælg *Nøglen til status i ProxyADM*, og læg nøglen ind i ProxyADM under Administration → LLM-server. Står der en anden firewall mellem proxyen og serveren, skal den åbne for TCP 8444.
+
 ## Sådan er den beskyttet
 
 - llama.cpp bygges fra en bestemt commit af en bruger uden rettigheder, uden webside og værktøjer. Modelfilens SHA-256 kontrolleres.
 - Tjenesten kører som egen bruger uden root, med https og API-nøgle, og kan kun skrive i sin egen midlertidige mappe.
 - Firewallen lukker for alt andet end SSH fra admin-nettet og API'et fra proxyen. Tjenestens bruger kan ikke åbne forbindelser ud; det håndhæves både i nftables og i systemd.
 - `/health` svarer uden nøgle, men kun til proxyen og maskinen selv.
+- Administrationstjenesten kører som sin egen bruger uden rettigheder, kan kun læse, kræver sin egen nøgle og nås kun af proxyen; den kan ikke selv åbne forbindelser ud.
 
 ## Valg
 

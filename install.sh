@@ -11,6 +11,8 @@ OPT=/opt/llm-server
 DATA=/srv/llm-server
 SVC=llm-server
 SVC_USER=llm
+MANAGE=llm-manage          # administrationstjenesten: egen bruger, egen nøgle, kan i denne udgave kun læse
+MANAGE_PORT=8444
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 say()  { printf '\n== %s\n' "$*"; }
@@ -27,13 +29,14 @@ Brug: ./install.sh [--client ADRESSE[,ADRESSE]] [--admin NET[,NET]] [valg]
   --port     API'ets port (standard 8443)
   --cpu      auto (standard) eller avx (byg som til en CPU uden AVX2/FMA)
   --new-key  lav en ny API-nøgle          --new-cert  lav et nyt certifikat
+  --new-manage-key  lav en ny administrationsnøgle (proxyen spørger om serverens tilstand på port 8444)
 Mangler --client eller --admin, spørger scriptet. Svarene huskes til næste kørsel.
 TXT
 }
 
 # ---------- valg ----------
 LOCK=/run/llm-server-install.lock
-CLIENT= ADMIN= MODEL= PORT= CPU=auto NEW_KEY=0 NEW_CERT=0 MAKE_ROOM=0
+CLIENT= ADMIN= MODEL= PORT= CPU=auto NEW_KEY=0 NEW_CERT=0 NEW_MANAGE=0 MAKE_ROOM=0
 [ "$(id -u)" = 0 ] || { usage; die "skal køres som root"; }
 A_CLIENT= A_ADMIN= A_MODEL= A_PORT=
 while [ $# -gt 0 ]; do
@@ -46,6 +49,7 @@ while [ $# -gt 0 ]; do
     --cpu) CPU=$2; shift 2 ;;
     --new-key) NEW_KEY=1; shift ;;
     --new-cert) NEW_CERT=1; shift ;;
+    --new-manage-key) NEW_MANAGE=1; shift ;;
     --make-room) MAKE_ROOM=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage; die "ukendt valg: $1" ;;
@@ -80,6 +84,7 @@ esac
 M_FILE=${M_PARTS%% *}
 M_SIZE=$(awk '{s+=$2} END{printf "%.0f", s}' <<<"$M_PARTS")
 [[ $PORT =~ ^[0-9]{1,5}$ ]] && [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65535 ] || die "--port skal være 1024-65535"
+[ "$PORT" != "$MANAGE_PORT" ] || die "--port må ikke være $MANAGE_PORT, som administrationstjenesten bruger"
 case $CPU in auto|avx) ;; *) die "--cpu skal være auto eller avx" ;; esac
 
 # ---------- 1. maskinen ----------
@@ -170,13 +175,14 @@ done
 # ---------- 3. bruger og mapper ----------
 say "3/9 Bruger og mapper"
 getent passwd "$SVC_USER" >/dev/null || useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin "$SVC_USER"
+getent passwd "$MANAGE" >/dev/null || useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin "$MANAGE"
 getent passwd llm-build >/dev/null || useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin llm-build
 install -d -m 0750 -o root -g "$SVC_USER" "$ETC"
 install -d -m 0755 "$OPT" "$DATA" "$DATA/models"
 # Menuen og scriptet selv lægges fast på maskinen, så senere ændringer ikke afhænger af mappen her
 if [ "$HERE" != "$OPT/setup" ]; then
   install -d -m 0755 "$OPT/setup"
-  install -m 0755 "$HERE"/{install.sh,build-llama.sh,prove.py,hunt.py,llm-menu,llm-update} "$OPT/setup/"
+  install -m 0755 "$HERE"/{install.sh,build-llama.sh,prove.py,hunt.py,manage.py,llm-menu,llm-update} "$OPT/setup/"
   install -m 0644 "$HERE"/{VERSION,REPO,release.pub} "$OPT/setup/"
   install -m 0755 "$HERE/llm-menu" "$HERE/llm-update" /usr/local/sbin/
 fi
@@ -198,7 +204,7 @@ table inet llm_server {
     ct state invalid drop
     meta l4proto { icmp, ipv6-icmp } limit rate 20/second accept
     ip saddr { ${ADMIN//,/, } } tcp dport { ${SSH_PORTS//,/, } } accept
-    ip saddr { ${CLIENT//,/, } } tcp dport $PORT accept
+    ip saddr { ${CLIENT//,/, } } tcp dport { $PORT, $MANAGE_PORT } accept
   }
   chain forward { type filter hook forward priority filter; policy drop; }
   chain output {
@@ -207,6 +213,8 @@ table inet llm_server {
     # Modellen svarer kun; den må ikke selv åbne forbindelser
     meta skuid "$SVC_USER" ct state established,related accept
     meta skuid "$SVC_USER" counter drop
+    meta skuid "$MANAGE" ct state established,related accept
+    meta skuid "$MANAGE" counter drop
   }
 }
 NFT
@@ -266,6 +274,12 @@ if [ "$NEW_KEY" = 1 ] || [ ! -s "$ETC/api-key" ]; then
   (umask 077; openssl rand -hex 32 > "$ETC/api-key.new")
   chown root:"$SVC_USER" "$ETC/api-key.new"; chmod 0640 "$ETC/api-key.new"; mv "$ETC/api-key.new" "$ETC/api-key"
   echo "ny API-nøgle lavet"
+fi
+# Administrationsnøglen læses kun af systemd (LoadCredential), derfor root alene
+if [ "$NEW_MANAGE" = 1 ] || [ ! -s "$ETC/manage-key" ]; then
+  (umask 077; openssl rand -hex 32 > "$ETC/manage-key.new")
+  chmod 0600 "$ETC/manage-key.new"; mv "$ETC/manage-key.new" "$ETC/manage-key"
+  echo "ny administrationsnøgle lavet"
 fi
 if [ "$NEW_CERT" = 1 ] || [ ! -s "$ETC/cert.pem" ] || [ ! -s "$ETC/key.pem" ]; then
   SAN="DNS:$(hostname),DNS:localhost,IP:127.0.0.1"
@@ -328,7 +342,60 @@ SystemCallFilter=mlock mlock2 mlockall
 WantedBy=multi-user.target
 UNIT
 
+cat > /etc/systemd/system/$MANAGE.service <<UNIT
+# Skrevet af install.sh; ret dér
+[Unit]
+Description=LLM-serverens administrationstjeneste (status til proxyen)
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+User=$MANAGE
+Group=$MANAGE
+ExecStart=/usr/bin/python3 -I $OPT/setup/manage.py --port $MANAGE_PORT --api-port $PORT
+LoadCredential=key:$ETC/manage-key
+LoadCredential=cert.pem:$ETC/cert.pem
+LoadCredential=tls.key:$ETC/key.pem
+Restart=on-failure
+RestartSec=10
+MemoryMax=128M
+TasksMax=32
+UMask=0077
+# Kun proxyen og maskinen selv kan nå tjenesten, og den kan ikke selv nå andre
+IPAddressDeny=any
+IPAddressAllow=localhost ${CLIENT//,/ }
+RestrictAddressFamilies=AF_INET AF_UNIX
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
 systemctl daemon-reload
+systemctl enable -q "$MANAGE.service"
+systemctl restart "$MANAGE.service"
+sleep 2
+systemctl is-active -q "$MANAGE.service" || { journalctl -u "$MANAGE" -n 20 --no-pager -o cat; die "administrationstjenesten kunne ikke starte"; }
 systemctl enable -q "$SVC.service"
 systemctl reset-failed "$SVC.service" 2>/dev/null || true
 systemctl restart "$SVC.service"
@@ -350,4 +417,5 @@ Færdig. Til opsætningen i ProxyADM:
   Model:        $M_NAME
   Certifikat:   $(openssl x509 -in "$ETC/cert.pem" -noout -fingerprint -sha256 | cut -d= -f2)
   API-nøgle:    vises i menuen:  sudo llm-menu
+  Administration: port $MANAGE_PORT; nøglen vises samme sted
 TXT

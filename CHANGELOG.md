@@ -1,5 +1,10 @@
 # Ændringer
 
+## 0.5.0 (2026-12-30)
+
+- Ny administrationstjeneste, så ProxyADM kan vise serverens tilstand: model, modelfiler, disk og hukommelse. Den kan kun læse, har sin egen nøgle og svarer kun proxyen på port 8444.
+- Menupunktet «Nøglen til status i ProxyADM».
+
 ## 0.4.0 (2026-12-24)
 
 - Ny prøve, «Prøv natanalysen»: kan modellen finde det, faste regler ikke ser? 16 opdigtede døgn med kendt facit.
