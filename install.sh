@@ -11,7 +11,7 @@ OPT=/opt/llm-server
 DATA=/srv/llm-server
 SVC=llm-server
 SVC_USER=llm
-MANAGE=llm-manage          # administrationstjenesten: egen bruger, egen nøgle, kan i denne udgave kun læse
+MANAGE=llm-manage          # administrationstjenesten: egen bruger, egen nøgle; bestillinger udføres af root-enheden llm-action
 MANAGE_PORT=8444
 HERE=$(cd "$(dirname "$0")" && pwd)
 
@@ -182,12 +182,17 @@ install -d -m 0755 "$OPT" "$DATA" "$DATA/models"
 # Menuen og scriptet selv lægges fast på maskinen, så senere ændringer ikke afhænger af mappen her
 if [ "$HERE" != "$OPT/setup" ]; then
   install -d -m 0755 "$OPT/setup"
-  install -m 0755 "$HERE"/{install.sh,build-llama.sh,prove.py,hunt.py,manage.py,llm-menu,llm-update} "$OPT/setup/"
+  install -m 0755 "$HERE"/{install.sh,build-llama.sh,prove.py,hunt.py,manage.py,action.py,llm-menu,llm-update} "$OPT/setup/"
   install -m 0644 "$HERE"/{VERSION,REPO,release.pub} "$OPT/setup/"
   install -m 0755 "$HERE/llm-menu" "$HERE/llm-update" /usr/local/sbin/
 fi
-printf 'CLIENT=%s\nADMIN=%s\nMODEL=%s\nPORT=%s\n' "$CLIENT" "$ADMIN" "$MODEL" "$PORT" > "$ETC/install.conf"
-chmod 0600 "$ETC/install.conf"
+# Et skift gemmes først, når den nye model er på disken: bliver hentningen afbrudt, skifter den næste ændring ikke uden at være bedt om det
+save_conf() {
+  printf 'CLIENT=%s\nADMIN=%s\nMODEL=%s\nPORT=%s\n' "$CLIENT" "$ADMIN" "$1" "$PORT" > "$ETC/install.conf"
+  chmod 0600 "$ETC/install.conf"
+}
+OLD_MODEL=$(saved MODEL)
+save_conf "${OLD_MODEL:-$MODEL}"
 
 # ---------- 4. firewall ----------
 say "4/9 Firewall"
@@ -253,13 +258,14 @@ else
     # Tjenesten holder den gamle fil åben, så pladsen bliver først ledig, når den er stoppet
     systemctl stop "$SVC.service" 2>/dev/null || true
     others | while read -r f _; do echo "sletter $f for at få plads"; rm -f -- "$DATA/models/$f"; done
+    save_conf "$MODEL"          # den gamle model findes ikke længere
   fi
   while read -r F SIZE SHA; do
     [ ! -f "$DATA/models/$F" ] || continue
     PART=$DATA/models/$F.part
     if [ ! -f "$PART" ] || [ "$(stat -c %s "$PART")" -lt "$SIZE" ]; then
       echo "henter $F"
-      curl -fL --proto '=https' --proto-redir '=https' --retry 5 --retry-delay 5 -C - -sS -o "$PART" "https://huggingface.co/$M_REPO/resolve/$M_REV/$F" </dev/null \
+      curl -fL --proto '=https' --proto-redir '=https' --connect-timeout 30 --speed-limit 1000 --speed-time 300 --retry 5 --retry-delay 5 -C - -sS -o "$PART" "https://huggingface.co/$M_REPO/resolve/$M_REV/$F" </dev/null \
         || die "modellen kunne ikke hentes. Kør scriptet igen: det fortsætter, hvor det slap"
     fi
     echo "$SHA  $PART" | sha256sum -c --status || { rm -f -- "$PART"; die "modellens kontrolsum passer ikke; filen er slettet. Kør scriptet igen"; }
@@ -267,6 +273,8 @@ else
   done <<<"$M_PARTS"
   echo "kontrolsummen passer"
 fi
+
+save_conf "$MODEL"
 
 # ---------- 7. nøgle og certifikat ----------
 say "7/9 API-nøgle og certifikat"
@@ -353,6 +361,9 @@ Wants=network-online.target
 User=$MANAGE
 Group=$MANAGE
 ExecStart=/usr/bin/python3 -I $OPT/setup/manage.py --port $MANAGE_PORT --api-port $PORT
+# Her lægges en bestilling; det eneste sted, tjenesten kan skrive
+RuntimeDirectory=$MANAGE
+RuntimeDirectoryMode=0750
 LoadCredential=key:$ETC/manage-key
 LoadCredential=cert.pem:$ETC/cert.pem
 LoadCredential=tls.key:$ETC/key.pem
@@ -391,7 +402,35 @@ SystemCallFilter=~@privileged
 WantedBy=multi-user.target
 UNIT
 
+# Bestillinger fra portalen: root kontrollerer dem igen og udfører dem (action.py). Enheden må ikke genstartes herfra: det kan være den, der kører os
+install -d -m 0755 /var/lib/llm-server-action
+cat > /etc/systemd/system/llm-action.path <<UNIT
+# Skrevet af install.sh; ret dér
+[Unit]
+Description=Venter på en bestilling til LLM-serveren
+
+[Path]
+PathExists=/run/$MANAGE/request.json
+Unit=llm-action.service
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+cat > /etc/systemd/system/llm-action.service <<UNIT
+# Skrevet af install.sh; ret dér
+[Unit]
+Description=Udfører en bestilling: brug eller slet en model
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I $OPT/setup/action.py
+TimeoutStartSec=24h
+UMask=0022
+UNIT
+
 systemctl daemon-reload
+systemctl enable -q llm-action.path
+systemctl start llm-action.path
 systemctl enable -q "$MANAGE.service"
 systemctl restart "$MANAGE.service"
 sleep 2

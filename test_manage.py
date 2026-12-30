@@ -44,17 +44,24 @@ class Status(unittest.TestCase):
 
 class Http(unittest.TestCase):
     def setUp(self):
-        self.server = m.Server(("127.0.0.1", 0), KEY, None, lambda: {"model": "demo"})
+        self.orders = []
+
+        def submit(raw):
+            if raw == b"nej":
+                raise m.Refused(409, "optaget")
+            self.orders.append(raw)
+            return {"ok": True}
+        self.server = m.Server(("127.0.0.1", 0), KEY, None, lambda: {"model": "demo"}, submit)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
 
-    def ask(self, path, auth=None, method="GET"):
+    def ask(self, path, auth=None, method="GET", body=None):
         c = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
         try:
-            c.request(method, path, headers={} if auth is None else {"Authorization": auth})
+            c.request(method, path, body=body, headers={} if auth is None else {"Authorization": auth})
             r = c.getresponse()
             return r.status, r.read().decode()
         finally:
@@ -67,10 +74,19 @@ class Http(unittest.TestCase):
             self.assertEqual(code, 401, auth)
             self.assertNotIn("demo", body)
 
-    def test_nothing_but_status_and_nothing_but_get(self):
+    def test_nothing_but_status_and_action(self):
         self.assertEqual(self.ask("/", f"Bearer {KEY}")[0], 404)
         self.assertEqual(self.ask("/status?x=1", f"Bearer {KEY}")[0], 404)
-        self.assertEqual(self.ask("/status", f"Bearer {KEY}", "POST")[0], 501)
+        self.assertEqual(self.ask("/status", f"Bearer {KEY}", "POST")[0], 404)
+        self.assertEqual(self.ask("/action", f"Bearer {KEY}")[0], 404)
+        self.assertEqual(self.ask("/status", f"Bearer {KEY}", "PUT")[0], 501)
+
+    def test_an_order_needs_the_key_and_has_a_size_limit(self):
+        self.assertEqual(self.ask("/action", "Bearer forkert", "POST", b"{}")[0], 401)
+        self.assertEqual(self.ask("/action", f"Bearer {KEY}", "POST", b"x" * (m.MAX_BODY + 1))[0], 413)
+        self.assertEqual(self.orders, [])
+        self.assertEqual(self.ask("/action", f"Bearer {KEY}", "POST", b"{}"), (202, '{"ok": true}'))
+        self.assertEqual(self.ask("/action", f"Bearer {KEY}", "POST", b"nej"), (409, '{"error": "optaget"}'))
 
 
 if __name__ == "__main__":

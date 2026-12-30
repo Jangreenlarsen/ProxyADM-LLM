@@ -2,7 +2,7 @@
 
 Installerer en lokal sprogmodel på en Debian 13-VM, så ProxyADM senere kan få sine logs analyseret. Intet forlader huset: serveren svarer kun proxyen og kan ikke selv åbne forbindelser.
 
-**Status:** ISO'en er prøvet i virtuelle maskiner (BIOS og UEFI) med en CPU uden AVX2/FMA og den lille model, også med afbrudt hentning, strømsvigt, genstart og ændringer i menuen. Den store model kører på en ældre Xeon-CPU uden AVX2 (ESXi) med 7-15 sekunder pr. svar. Qwen4 er endnu ikke prøvet på serveren. ProxyADM kan ikke bruge serveren endnu; koblingen laves kun, hvis en model består prøven i afsnit 4.
+**Status:** ISO'en er prøvet i virtuelle maskiner (BIOS og UEFI) med en CPU uden AVX2/FMA og den lille model, også med afbrudt hentning, strømsvigt, genstart og ændringer i menuen. Den store model kører på en ældre Xeon-CPU uden AVX2 (ESXi) med 7-15 sekunder pr. svar. Qwen4 kører på serveren og har bestået prøven i afsnit 4. ProxyADM viser serverens tilstand og bruger den til natanalysen.
 
 ## 1. Lav VM'en på ESXi
 
@@ -73,13 +73,16 @@ Ny udgivelse: ret `VERSION` og `CHANGELOG.md`, commit og push `main`, og kør `L
 
 Fra version 0.5.0 kan proxyen spørge serveren om dens tilstand (model, modelfiler, disk, hukommelse og om API'et svarer). Opdatér serveren i menuen, vælg *Nøglen til status i ProxyADM*, og læg nøglen ind i ProxyADM under Administration → LLM-server. Står der en anden firewall mellem proxyen og serveren, skal den åbne for TCP 8444.
 
+Fra version 0.6.0 kan modellen også skiftes og ubrugte modeller slettes fra samme side. En stor model hentes i baggrunden; den gamle kører, til den nye er hentet og kontrolleret. Er der ikke plads, slettes intet af sig selv: slet en model først.
+
 ## Sådan er den beskyttet
 
 - llama.cpp bygges fra en bestemt commit af en bruger uden rettigheder, uden webside og værktøjer. Modelfilens SHA-256 kontrolleres.
 - Tjenesten kører som egen bruger uden root, med https og API-nøgle, og kan kun skrive i sin egen midlertidige mappe.
 - Firewallen lukker for alt andet end SSH fra admin-nettet og API'et fra proxyen. Tjenestens bruger kan ikke åbne forbindelser ud; det håndhæves både i nftables og i systemd.
 - `/health` svarer uden nøgle, men kun til proxyen og maskinen selv.
-- Administrationstjenesten kører som sin egen bruger uden rettigheder, kan kun læse, kræver sin egen nøgle og nås kun af proxyen; den kan ikke selv åbne forbindelser ud.
+- Administrationstjenesten kører som sin egen bruger uden rettigheder, kræver sin egen nøgle og nås kun af proxyen; den kan ikke selv åbne forbindelser ud.
+- Den kan kun bestille «brug model» og «slet model» for modellerne i kataloget. En root-enhed (`action.py`) kontrollerer bestillingen igen. En overtaget proxy kan altså skifte og slette disse modeller, men ikke lægge egne filer på serveren.
 
 ## Valg
 

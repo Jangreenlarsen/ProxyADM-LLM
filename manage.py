@@ -2,7 +2,9 @@
 """Administrationstjenesten: proxyen kan spørge om serverens tilstand, uden at nogen logger ind.
 
 Kører som sin egen bruger uden rettigheder, på sin egen port med sin egen nøgle, og kun proxyen kan nå den (firewall og systemd).
-Den kan i denne udgave kun læse: der er ét kald, GET /status. Nøgle og certifikat får den af systemd (LoadCredential).
+GET /status fortæller, hvordan serveren har det. POST /action bestiller «brug model» eller «slet model» for en model i kataloget herunder:
+tjenesten skriver kun bestillingen, og root-enheden llm-action (action.py) kontrollerer den igen og udfører den.
+Nøgle og certifikat får tjenesten af systemd (LoadCredential).
 
     manage.py --port 8444 --api-port 8443
 """
@@ -24,6 +26,18 @@ UNIT_FILE = "etc/systemd/system/llm-server.service"
 MODEL_DIR = "srv/llm-server/models"
 TIMEOUT = 10                    # sekunder pr. forbindelse; en klient, der tier, må ikke holde en tråd for evigt
 MIN_KEY = 32
+REQUEST_FILE = "run/llm-manage/request.json"            # tjenestens RuntimeDirectory; llm-action.path holder øje
+ACTION_FILE = "var/lib/llm-server-action/action.json"   # skrevet af root, læst af alle
+ACTIONS = ("use", "delete")
+MAX_BODY = 1024
+# Modellerne, install.sh kan hente. En test holder navne, filer og størrelser lig install.sh
+CATALOG = {
+    "26b": {"name": "gemma-4-26b-a4b", "ram_gb": 24, "parts": (("gemma-4-26B-A4B-it-Q4_0.gguf", 14618145824),)},
+    "e4b": {"name": "gemma-4-e4b", "ram_gb": 8, "parts": (("gemma-4-E4B-it-Q4_0.gguf", 4590807392),)},
+    "qwen4": {"name": "qwen4-35b-a3b", "ram_gb": 40, "parts": (("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf", 10948032),
+                                                             ("Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf", 27989660224),
+                                                             ("Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf", 4897230240))},
+}
 
 
 def read(path: Path) -> str:
@@ -62,6 +76,89 @@ def models(folder: Path) -> list[dict]:
             except OSError:
                 continue
     return out
+
+
+def size_of(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:                     # filen er væk, eller omdøbt, mens der tælles
+        return 0
+
+
+def catalog(folder: Path, active: str) -> list[dict]:
+    """Hver model i kataloget: hentet, delvist hentet og i brug."""
+    out = []
+    for key, c in CATALOG.items():
+        whole = [(folder / f).is_file() for f, _size in c["parts"]]
+        started = any((folder / f"{f}.part").is_file() for f, _size in c["parts"])
+        got = sum(size_of(folder / f) or size_of(folder / f"{f}.part") for f, _size in c["parts"])
+        out.append({"key": key, "name": c["name"], "ram_gb": c["ram_gb"], "bytes": sum(size for _f, size in c["parts"]),
+                    "have": all(whole), "partial": not all(whole) and (started or any(whole)), "active": c["name"] == active, "got": got})
+    return out
+
+
+def unit_state(unit: str) -> str:
+    try:
+        res = subprocess.run(["systemctl", "is-active", unit], capture_output=True, encoding="utf-8", timeout=TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return (res.stdout or "").strip() or "unknown"
+
+
+def last_action(root: str = "/", state=unit_state) -> dict | None:
+    """Den seneste bestilling og hvordan det gik. En bestilling, root ikke har taget endnu, er også i gang.
+    Står den som i gang, uden at enheden kører, blev den afbrudt."""
+    pending = read(Path(root) / REQUEST_FILE)
+    if pending:
+        try:
+            d = json.loads(pending)
+            return {"state": "running", "action": d["action"], "model": d["model"]}
+        except (ValueError, KeyError, TypeError):
+            pass
+    try:
+        d = json.loads(read(Path(root) / ACTION_FILE) or "null")
+    except ValueError:
+        return None
+    if not isinstance(d, dict):
+        return None
+    if d.get("state") == "running" and state("llm-action.service") not in ("active", "activating"):
+        d = {**d, "state": "failed", "error": "ændringen blev afbrudt, fx af en genstart"}
+    return d
+
+
+class Refused(Exception):
+    """Bestillingen afvises; teksten vises i portalen."""
+
+    def __init__(self, code: int, text: str):
+        super().__init__(text)
+        self.code = code
+
+
+def order(raw: bytes, root: str = "/", state=unit_state) -> dict:
+    """Kontrollér en bestilling og læg den til root-enheden."""
+    try:
+        d = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise Refused(400, "bestillingen kan ikke læses") from None
+    if not isinstance(d, dict) or set(d) != {"action", "model"} or d["action"] not in ACTIONS or not isinstance(d["model"], str) or d["model"] not in CATALOG:
+        raise Refused(400, "ukendt handling eller model")
+    top = Path(root)
+    path = top / REQUEST_FILE
+    if path.exists() or (last_action(root, state) or {}).get("state") == "running":
+        raise Refused(409, "en anden ændring er i gang; vent til den er færdig")
+    if state("llm-hunt.service") in ("active", "activating"):
+        raise Refused(409, "natanalysens prøve kører på LLM-serveren; stop den i menuen først")
+    entry = next(c for c in catalog(top / MODEL_DIR, unit_value(read(top / UNIT_FILE), "--alias")) if c["key"] == d["model"])
+    if d["action"] == "delete" and entry["active"]:
+        raise Refused(409, "modellen er i brug og kan ikke slettes; skift model først")
+    if d["action"] == "delete" and not (entry["have"] or entry["partial"]):
+        raise Refused(409, "modellen ligger ikke på serveren")
+    if d["action"] == "use" and entry["active"] and state("llm-server.service") == "active":
+        raise Refused(409, "modellen er allerede i brug")
+    staged = path.with_suffix(".new")
+    staged.write_text(json.dumps(d), encoding="utf-8")
+    os.replace(staged, path)
+    return d
 
 
 def service_state() -> str:
@@ -103,6 +200,8 @@ def status(api_port: int, cafile: str, root: str = "/", service=service_state, a
         "model_file": Path(unit_value(unit, "--model")).name,
         "context": int(unit_value(unit, "--ctx-size") or 0),
         "models": models(top / MODEL_DIR),
+        "catalog": catalog(top / MODEL_DIR, unit_value(unit, "--alias")),
+        "action": last_action(root),
         "disk": space,
         "ram": meminfo(read(top / "proc/meminfo")),
         "cores": os.cpu_count(),
@@ -125,10 +224,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def do_GET(self) -> None:           # noqa: N802
+    def _allowed(self) -> bool:
         given = self.headers.get("Authorization", "")
-        if not hmac.compare_digest(given.encode("utf-8", "replace"), f"Bearer {self.server.key}".encode()):
-            self._answer(401, {"error": "forkert nøgle"})
+        if hmac.compare_digest(given.encode("utf-8", "replace"), f"Bearer {self.server.key}".encode()):
+            return True
+        self._answer(401, {"error": "forkert nøgle"})
+        return False
+
+    def do_POST(self) -> None:          # noqa: N802
+        if not self._allowed():
+            return
+        if self.path != "/action":
+            self._answer(404, {"error": "ukendt"})
+            return
+        length = self.headers.get("Content-Length", "")
+        if not length.isdigit() or int(length) > MAX_BODY:
+            self._answer(413, {"error": "bestillingen er for stor"})
+            return
+        try:
+            done = self.server.submit(self.rfile.read(int(length)))
+        except Refused as exc:
+            self._answer(exc.code, {"error": str(exc)})
+            return
+        except OSError:
+            self._answer(500, {"error": "bestillingen kunne ikke gemmes"})
+            return
+        self._answer(202, done)
+
+    def do_GET(self) -> None:           # noqa: N802
+        if not self._allowed():
             return
         if self.path != "/status":
             self._answer(404, {"error": "ukendt"})
@@ -142,8 +266,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, key: str, context: ssl.SSLContext | None, report):
-        self.key, self.context, self.report = key, context, report
+    def __init__(self, address, key: str, context: ssl.SSLContext | None, report, submit=order):
+        self.key, self.context, self.report, self.submit = key, context, report, submit
         super().__init__(address, Handler)
 
     def finish_request(self, request, client_address) -> None:

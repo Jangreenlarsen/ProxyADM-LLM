@@ -1,5 +1,11 @@
 # Ændringer
 
+## 0.6.0 (2026-12-30)
+
+- ProxyADM kan skifte model og slette modeller, der ikke er i brug. Kun de tre modeller i kataloget; en root-enhed kontrollerer bestillingen igen og udfører den.
+- Kan den nye model ikke tages i brug, sættes den gamle tilbage. Intet slettes uden at være valgt.
+- Et modelskift gemmes først, når den nye model er hentet; en afbrudt hentning skifter ikke model senere. En hentning, der går i stå, afbrydes og forsøges igen.
+
 ## 0.5.0 (2026-12-30)
 
 - Ny administrationstjeneste, så ProxyADM kan vise serverens tilstand: model, modelfiler, disk og hukommelse. Den kan kun læse, har sin egen nøgle og svarer kun proxyen på port 8444.
