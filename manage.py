@@ -17,9 +17,11 @@ import http.server
 import json
 import os
 import re
+import secrets
 import shutil
 import ssl
 import subprocess
+import time
 import urllib.request
 from pathlib import Path
 
@@ -32,6 +34,11 @@ REQUEST_FILE = "run/llm-manage/request.json"            # tjenestens RuntimeDire
 ACTION_FILE = "var/lib/llm-server-action/action.json"   # skrevet af root, læst af alle
 REGISTRY_FILE = "var/lib/llm-server-action/models.json"   # modeller hentet udefra; skrevet af root, læst af alle
 ACTIONS = ("use", "delete", "add")
+TICKET_FILE = "run/llm-manage/ticket.json"             # billetten til en upload (kun dens sha256); upload.py læser den
+UPLOAD_REQUEST_FILE = "run/llm-upload/request.json"    # upload-tjenestens bestilling til root
+INCOMING_DIR = "srv/llm-server/incoming"
+UPLOAD_PORT = 8445
+TICKET_TTL = 3600
 MAX_BODY = 1024
 MAX_PARTS = 50
 CTX = 16384                     # kontekst for modeller uden for kataloget
@@ -183,6 +190,17 @@ class Refused(Exception):
         self.code = code
 
 
+def ticket(root: str = "/", now=time.time) -> dict:
+    """En ny billet til upload-siden. Kun dens sha256 gemmes; selve billetten får proxyen og ingen andre."""
+    token, expires = secrets.token_urlsafe(32), int(now()) + TICKET_TTL
+    path = Path(root) / TICKET_FILE
+    staged = path.with_suffix(".tmp")
+    staged.write_text(json.dumps({"sha256": hashlib.sha256(token.encode()).hexdigest(), "expires": expires}), encoding="utf-8")
+    os.chmod(staged, 0o640)                             # upload-tjenesten er med i gruppen
+    os.replace(staged, path)
+    return {"action": "ticket", "ticket": token, "port": UPLOAD_PORT, "expires": expires}
+
+
 def order(raw: bytes, root: str = "/", state=unit_state) -> dict:
     """Kontrollér en bestilling og læg den til root-enheden."""
     try:
@@ -191,6 +209,8 @@ def order(raw: bytes, root: str = "/", state=unit_state) -> dict:
         raise Refused(400, "bestillingen kan ikke læses") from None
     top = Path(root)
     every = known(root)
+    if d == {"action": "ticket"}:
+        return ticket(root)
     if isinstance(d, dict) and set(d) == {"action", "url"} and d["action"] == "add":
         if not url_key(d["url"]):
             raise Refused(400, "adressen skal være en .gguf-fil på huggingface.co (…/resolve/… eller …/blob/…)")

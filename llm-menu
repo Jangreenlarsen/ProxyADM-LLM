@@ -38,6 +38,7 @@ status() {
   msg "Version:       $(head -n1 "$SETUP/VERSION")
 Tjeneste:      $(systemctl is-active llm-server), API'et $health
 Status til ProxyADM: $(systemctl is-active llm-manage), port 8444
+Upload fra pc:       $(systemctl is-active llm-upload), port 8445
 Firewall:      $(nft list table inet llm_server >/dev/null 2>&1 && echo aktiv || echo 'IKKE AKTIV')
 
 Adresse:       $(addresses)

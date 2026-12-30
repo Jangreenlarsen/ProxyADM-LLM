@@ -257,7 +257,9 @@ def missing_bytes(folder: Path, parts: list) -> int:
 
 def download(root: Path, key: str, entry: dict, run) -> None:
     """Hent de filer, der mangler, med fortsættelse og kontrolsum. En afbrudt hentning ligger som .part til næste gang."""
-    folder, src = root / m.MODEL_DIR, entry["source"]
+    folder, src = root / m.MODEL_DIR, entry.get("source")
+    if src is None:
+        raise Problem("modellens filer mangler; upload dem igen")
     free, need = shutil.disk_usage(folder).free, missing_bytes(folder, entry["parts"]) + SPARE
     if free < need:
         raise Problem(f"for lidt diskplads: der skal bruges {need // 10**9} GB, og der er {free // 10**9} GB ledig. Slet en model først")
@@ -280,6 +282,89 @@ def download(root: Path, key: str, entry: dict, run) -> None:
         os.replace(part, folder / name)
 
 
+# ---------- en model uploadet fra en pc ----------
+
+def read_upload(path: Path) -> list[str] | None:
+    """Filnavnene i upload-tjenestens bestilling, hvis den er gyldig. Kaldet fjerner den ikke."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(20_000) if stat.S_ISREG(os.fstat(fh.fileno()).st_mode) else b""
+        files = json.loads(raw)["files"]
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+    good = isinstance(files, list) and 0 < len(files) <= m.MAX_PARTS and all(isinstance(f, str) and m.FILE_RE.fullmatch(f) for f in files)
+    return sorted(files) if good and len(set(files)) == len(files) else None
+
+
+def upload_key(files: list[str]) -> str:
+    return "c" + hashlib.sha256(("upload/" + "/".join(files)).encode()).hexdigest()[:10]
+
+
+def whole_model(files: list[str]) -> bool:
+    """Én fil, eller alle delene af én delt model."""
+    split = SPLIT.fullmatch(files[0])
+    if not split:
+        return len(files) == 1
+    return files == [f"{split.group(1)}-{i:05d}-of-{split.group(3)}.gguf" for i in range(1, int(split.group(3)) + 1)]
+
+
+def take_over(path: Path, target: Path) -> tuple[int, str]:
+    """Gør en uploadet fil til roots og flyt den på plads. → (størrelse, sha256). Mappen tilhører upload-brugeren, så alt sker på den
+    åbnede fil, og et link eller en udskiftet fil afvises."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    except OSError:
+        raise Problem(f"{path.name} kunne ikke åbnes; upload filen igen") from None
+    with os.fdopen(fd, "rb") as fh:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or os.path.islink(path):
+            raise Problem(f"{path.name} er ikke en almindelig fil")
+        if fh.read(4) != b"GGUF":
+            raise Problem(f"{path.name} er ikke en GGUF-fil")
+        digest = hashlib.sha256(b"GGUF")
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(block)
+        if hasattr(os, "fchown"):
+            if os.geteuid() == 0:
+                os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o644)
+    os.replace(path, target)
+    moved = os.lstat(target)
+    if (moved.st_dev, moved.st_ino) != (info.st_dev, info.st_ino):
+        target.unlink()
+        raise Problem(f"{path.name} blev skiftet ud undervejs")
+    return info.st_size, digest.hexdigest()
+
+
+def register_upload(root: Path, files: list[str], lock=install_lock) -> str | None:
+    incoming, folder, key = root / m.INCOMING_DIR, root / m.MODEL_DIR, upload_key(files)
+    moved = []
+    with lock(root) as free:
+        if not free:
+            return "en anden ændring er i gang på LLM-serveren; upload igen, når den er færdig"
+        try:
+            if not whole_model(files):
+                raise Problem("vælg én model: alle delene af den og intet andet")
+            sizes = []
+            for name in files:
+                if os.path.lexists(folder / name):
+                    raise Problem(f"{name} findes allerede på serveren")
+                sizes.append(m.size_of(incoming / name))
+            entry_for(root, key, [(n, size or 1, "0" * 64) for n, size in zip(files, sizes)], None)     # RAM og navne, før noget flyttes
+            parts = []
+            for name in files:
+                size, digest = take_over(incoming / name, folder / name)
+                moved.append(folder / name)
+                parts.append((name, size, digest))
+            register(root, key, entry_for(root, key, parts, None))
+        except Problem as exc:
+            for path in (*moved, *(incoming / n for n in files)):
+                path.unlink(missing_ok=True)
+            return str(exc)
+    return None
+
+
 def add(root: Path, url: str, model: str, run, get=hf_json, lock=install_lock) -> str | None:
     with lock(root) as free:
         if not free:
@@ -291,8 +376,32 @@ def add(root: Path, url: str, model: str, run, get=hf_json, lock=install_lock) -
     return None
 
 
+def uploaded(top: Path, now, lock) -> int:
+    """Upload-tjenestens bestilling: kontrollér filerne og tag dem i kataloget."""
+    files = read_upload(top / m.UPLOAD_REQUEST_FILE)
+    try:
+        if files is not None:
+            job = {"state": "running", "action": "upload", "model": upload_key(files), "started": now()}
+            save(top, job)
+    finally:
+        clear_request(top / m.UPLOAD_REQUEST_FILE)
+        clear_request(top / m.TICKET_FILE)          # billetten gælder én upload
+    if files is None:
+        print("ingen gyldig upload", flush=True)
+        return 0
+    try:
+        error = register_upload(top, files, lock)
+    except BaseException:
+        save(top, {**job, "state": "failed", "finished": now(), "error": "en fejl på LLM-serveren; se loggen: journalctl -u llm-action"})
+        raise
+    save(top, {**job, "state": "failed" if error else "ok", "finished": now(), **({"error": error} if error else {})})
+    return 0
+
+
 def main(root: str = "/", run=shell, state=m.unit_state, now=time.time, lock=install_lock, get=hf_json) -> int:
     top = Path(root)
+    if not os.path.lexists(top / m.REQUEST_FILE) and os.path.lexists(top / m.UPLOAD_REQUEST_FILE):
+        return uploaded(top, now, lock)
     req = read_request(top / m.REQUEST_FILE, m.known(root))
     try:
         if req is not None:

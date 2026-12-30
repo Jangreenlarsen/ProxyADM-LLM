@@ -3,6 +3,7 @@
 ## 0.7.0 (2026-12-30)
 
 - ProxyADM kan få serveren til at hente en ny model fra Hugging Face ud fra adressen på en `.gguf`-fil, også delte modeller. Størrelse og SHA-256 slås op, en afbrudt hentning fortsætter, og RAM og diskplads tjekkes først. Hentede modeller kan bruges og slettes som de andre.
+- En modelfil kan uploades fra en pc på admin-nettet til port 8445. ProxyADM bestiller en billet til upload-siden; tjenesten kører som egen bruger, og root kontrollerer filerne, før de kommer i kataloget.
 
 ## 0.6.0 (2026-12-30)
 

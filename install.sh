@@ -13,6 +13,8 @@ SVC=llm-server
 SVC_USER=llm
 MANAGE=llm-manage          # administrationstjenesten: egen bruger, egen nøgle; bestillinger udføres af root-enheden llm-action
 MANAGE_PORT=8444
+UPLOAD=llm-upload         # upload af modelfiler fra en pc på admin-nettet; egen bruger
+UPLOAD_PORT=8445
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 say()  { printf '\n== %s\n' "$*"; }
@@ -88,7 +90,7 @@ esac
 M_FILE=${M_PARTS%% *}
 M_SIZE=$(awk '{s+=$2} END{printf "%.0f", s}' <<<"$M_PARTS")
 [[ $PORT =~ ^[0-9]{1,5}$ ]] && [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65535 ] || die "--port skal være 1024-65535"
-[ "$PORT" != "$MANAGE_PORT" ] || die "--port må ikke være $MANAGE_PORT, som administrationstjenesten bruger"
+[ "$PORT" != "$MANAGE_PORT" ] && [ "$PORT" != "$UPLOAD_PORT" ] || die "--port må ikke være $MANAGE_PORT eller $UPLOAD_PORT, som administrationen bruger"
 case $CPU in auto|avx) ;; *) die "--cpu skal være auto eller avx" ;; esac
 
 # ---------- 1. maskinen ----------
@@ -181,13 +183,15 @@ done
 say "3/9 Bruger og mapper"
 getent passwd "$SVC_USER" >/dev/null || useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin "$SVC_USER"
 getent passwd "$MANAGE" >/dev/null || useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin "$MANAGE"
+getent passwd "$UPLOAD" >/dev/null || useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin "$UPLOAD"
 getent passwd llm-build >/dev/null || useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin llm-build
 install -d -m 0750 -o root -g "$SVC_USER" "$ETC"
 install -d -m 0755 "$OPT" "$DATA" "$DATA/models"
+install -d -m 0755 -o "$UPLOAD" -g "$UPLOAD" "$DATA/incoming"
 # Menuen og scriptet selv lægges fast på maskinen, så senere ændringer ikke afhænger af mappen her
 if [ "$HERE" != "$OPT/setup" ]; then
   install -d -m 0755 "$OPT/setup"
-  install -m 0755 "$HERE"/{install.sh,build-llama.sh,prove.py,hunt.py,manage.py,action.py,llm-menu,llm-update} "$OPT/setup/"
+  install -m 0755 "$HERE"/{install.sh,build-llama.sh,prove.py,hunt.py,manage.py,action.py,upload.py,llm-menu,llm-update} "$OPT/setup/"
   install -m 0644 "$HERE"/{VERSION,REPO,release.pub} "$OPT/setup/"
   install -m 0755 "$HERE/llm-menu" "$HERE/llm-update" /usr/local/sbin/
 fi
@@ -215,6 +219,7 @@ table inet llm_server {
     meta l4proto { icmp, ipv6-icmp } limit rate 20/second accept
     ip saddr { ${ADMIN//,/, } } tcp dport { ${SSH_PORTS//,/, } } accept
     ip saddr { ${CLIENT//,/, } } tcp dport { $PORT, $MANAGE_PORT } accept
+    ip saddr { ${ADMIN//,/, } } tcp dport $UPLOAD_PORT accept
   }
   chain forward { type filter hook forward priority filter; policy drop; }
   chain output {
@@ -225,6 +230,8 @@ table inet llm_server {
     meta skuid "$SVC_USER" counter drop
     meta skuid "$MANAGE" ct state established,related accept
     meta skuid "$MANAGE" counter drop
+    meta skuid "$UPLOAD" ct state established,related accept
+    meta skuid "$UPLOAD" counter drop
   }
 }
 NFT
@@ -407,6 +414,58 @@ SystemCallFilter=~@privileged
 WantedBy=multi-user.target
 UNIT
 
+cat > /etc/systemd/system/$UPLOAD.service <<UNIT
+# Skrevet af install.sh; ret dér
+[Unit]
+Description=Upload af modelfiler fra admin-nettet (med billet fra ProxyADM)
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+User=$UPLOAD
+Group=$UPLOAD
+# Læser billettens kontrolsum i administrationstjenestens mappe
+SupplementaryGroups=$MANAGE
+ExecStart=/usr/bin/python3 -I $OPT/setup/upload.py --port $UPLOAD_PORT
+RuntimeDirectory=$UPLOAD
+RuntimeDirectoryMode=0750
+ReadWritePaths=$DATA/incoming
+LoadCredential=cert.pem:$ETC/cert.pem
+LoadCredential=tls.key:$ETC/key.pem
+Restart=on-failure
+RestartSec=10
+TasksMax=32
+UMask=0077
+# Kun admin-nettet kan nå tjenesten, og den kan ikke selv åbne forbindelser
+IPAddressDeny=any
+IPAddressAllow=localhost ${ADMIN//,/ }
+RestrictAddressFamilies=AF_INET AF_UNIX
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
 # Bestillinger fra portalen: root kontrollerer dem igen og udfører dem (action.py). Enheden må ikke genstartes herfra: det kan være den, der kører os
 install -d -m 0755 /var/lib/llm-server-action
 cat > /etc/systemd/system/llm-action.path <<UNIT
@@ -416,6 +475,7 @@ Description=Venter på en bestilling til LLM-serveren
 
 [Path]
 PathExists=/run/$MANAGE/request.json
+PathExists=/run/$UPLOAD/request.json
 Unit=llm-action.service
 
 [Install]
@@ -424,7 +484,7 @@ UNIT
 cat > /etc/systemd/system/llm-action.service <<UNIT
 # Skrevet af install.sh; ret dér
 [Unit]
-Description=Udfører en bestilling: brug eller slet en model
+Description=Udfører en bestilling: hent, upload, brug eller slet en model
 
 [Service]
 Type=oneshot
@@ -440,6 +500,10 @@ systemctl enable -q "$MANAGE.service"
 systemctl restart "$MANAGE.service"
 sleep 2
 systemctl is-active -q "$MANAGE.service" || { journalctl -u "$MANAGE" -n 20 --no-pager -o cat; die "administrationstjenesten kunne ikke starte"; }
+systemctl enable -q "$UPLOAD.service"
+systemctl restart "$UPLOAD.service"
+sleep 2
+systemctl is-active -q "$UPLOAD.service" || { journalctl -u "$UPLOAD" -n 20 --no-pager -o cat; die "upload-tjenesten kunne ikke starte"; }
 systemctl enable -q "$SVC.service"
 systemctl reset-failed "$SVC.service" 2>/dev/null || true
 systemctl restart "$SVC.service"

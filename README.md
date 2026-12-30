@@ -77,6 +77,8 @@ Fra version 0.6.0 kan modellen også skiftes og ubrugte modeller slettes fra sam
 
 Fra version 0.7.0 kan serveren desuden hente en ny model fra Hugging Face: indsæt adressen på en `.gguf`-fil i ProxyADM. Størrelse og SHA-256 slås op hos Hugging Face, og alle dele af en delt model hentes. Modellen skal kunne ligge i hukommelsen (fil × 1,1 + 3 GB), og llama.cpp i denne version skal kende den; kan den ikke startes, sættes den gamle tilbage. Hentede modeller får konteksten 16384 og vælges med *Brug* som de andre.
 
+Samme version kan også modtage en modelfil fra din pc: vælg *Upload fil fra din PC* i ProxyADM, og åbn det link, der kommer frem. Siden ligger på LLM-serveren (`https://<serveren>:8445`), så pc'en skal være på admin-nettet (det, SSH er åbnet for), og en firewall imellem skal tillade TCP 8445. Certifikatet er serverens eget, så browseren advarer første gang; sammenlign fingeraftrykket med det i menuens status. Linket virker én gang og skal tages i brug inden en time.
+
 ## Sådan er den beskyttet
 
 - llama.cpp bygges fra en bestemt commit af en bruger uden rettigheder, uden webside og værktøjer. Modelfilens SHA-256 kontrolleres.
