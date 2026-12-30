@@ -116,14 +116,15 @@ missing() {
   done <<<"$M_PARTS"
   echo "$sum"
 }
-others() { [ ! -d "$DATA/models" ] || find "$DATA/models" -maxdepth 1 -type f \( -name '*.gguf' -o -name '*.gguf.part' \) -printf '%f %s\n' | awk -v keep="$(awk '{print $1; print $1 ".part"}' <<<"$M_PARTS" | paste -sd' ')" 'BEGIN{n=split(keep,k," "); for(i=1;i<=n;i++) skip[k[i]]=1} !($1 in skip)'; }
+UPLOADED=$(python3 -I "$HERE/manage.py" --uploaded-files 2>/dev/null || true)      # kan ikke hentes igen, så de slettes aldrig her
+others() { [ ! -d "$DATA/models" ] || find "$DATA/models" -maxdepth 1 -type f \( -name '*.gguf' -o -name '*.gguf.part' \) -printf '%f %s\n' | awk -v keep="$(awk '{print $1; print $1 ".part"}' <<<"$M_PARTS" | paste -sd' ') $UPLOADED" 'BEGIN{n=split(keep,k," "); for(i=1;i<=n;i++) skip[k[i]]=1} !($1 in skip)'; }
 MISSING=$(missing)
 [ -n "$M_REPO" ] || [ "$MISSING" = 0 ] || die "modellens filer mangler; hent den igen fra ProxyADM"
 if [ "$MISSING" -gt 0 ]; then
   FREE=$(df --output=avail -B1 "$DATA" | tail -n1); NEED=$((MISSING + 4000000000))
   if [ "$FREE" -lt "$NEED" ]; then
     ROOM=$(others | awk '{s+=$2} END{printf "%.0f", s}')
-    [ $((FREE + ROOM)) -ge "$NEED" ] || die "for lidt diskplads i $DATA: der skal bruges $((NEED / 1000000000)) GB, og der er $((FREE / 1000000000)) GB ledig ($((ROOM / 1000000000)) GB mere uden de andre modeller). Gør disken større"
+    [ $((FREE + ROOM)) -ge "$NEED" ] || die "for lidt diskplads i $DATA: der skal bruges $((NEED / 1000000000)) GB, og der er $((FREE / 1000000000)) GB ledig ($((ROOM / 1000000000)) GB mere uden de andre modeller). Slet en model i ProxyADM, eller gør disken større"
     [ "$MAKE_ROOM" = 1 ] || die "for lidt diskplads i $DATA: der skal bruges $((NEED / 1000000000)) GB, og der er $((FREE / 1000000000)) GB ledig. Med --make-room slettes de andre modeller først"
   fi
 fi
@@ -376,6 +377,7 @@ ExecStart=/usr/bin/python3 -I $OPT/setup/manage.py --port $MANAGE_PORT --api-por
 # Her lægges en bestilling; det eneste sted, tjenesten kan skrive
 RuntimeDirectory=$MANAGE
 RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
 LoadCredential=key:$ETC/manage-key
 LoadCredential=cert.pem:$ETC/cert.pem
 LoadCredential=tls.key:$ETC/key.pem
@@ -429,6 +431,7 @@ SupplementaryGroups=$MANAGE
 ExecStart=/usr/bin/python3 -I $OPT/setup/upload.py --port $UPLOAD_PORT
 RuntimeDirectory=$UPLOAD
 RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
 ReadWritePaths=$DATA/incoming
 LoadCredential=cert.pem:$ETC/cert.pem
 LoadCredential=tls.key:$ETC/key.pem
@@ -501,9 +504,14 @@ systemctl restart "$MANAGE.service"
 sleep 2
 systemctl is-active -q "$MANAGE.service" || { journalctl -u "$MANAGE" -n 20 --no-pager -o cat; die "administrationstjenesten kunne ikke starte"; }
 systemctl enable -q "$UPLOAD.service"
-systemctl restart "$UPLOAD.service"
-sleep 2
+# Et modelskift kører dette script; en upload i gang må ikke afbrydes af det, så tjenesten genstartes kun, når noget for den er ændret
+STAMP=$(cat "/etc/systemd/system/$UPLOAD.service" "$OPT"/setup/{upload,manage,action}.py "$ETC"/{cert,key}.pem | sha256sum | cut -d' ' -f1)
+if [ "$STAMP" != "$(cat "$ETC/upload.stamp" 2>/dev/null)" ] || ! systemctl is-active -q "$UPLOAD.service"; then
+  systemctl restart "$UPLOAD.service"
+  sleep 2
+fi
 systemctl is-active -q "$UPLOAD.service" || { journalctl -u "$UPLOAD" -n 20 --no-pager -o cat; die "upload-tjenesten kunne ikke starte"; }
+echo "$STAMP" > "$ETC/upload.stamp"
 systemctl enable -q "$SVC.service"
 systemctl reset-failed "$SVC.service" 2>/dev/null || true
 systemctl restart "$SVC.service"

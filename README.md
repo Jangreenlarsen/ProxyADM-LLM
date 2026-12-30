@@ -87,7 +87,7 @@ Samme version kan også modtage en modelfil fra din pc: vælg *Upload fil fra di
 - `/health` svarer uden nøgle, men kun til proxyen og maskinen selv.
 - Administrationstjenesten kører som sin egen bruger uden rettigheder, kræver sin egen nøgle og nås kun af proxyen; den kan ikke selv åbne forbindelser ud.
 - Den kan kun bestille «brug model», «slet model» og «hent model» fra huggingface.co. En root-enhed (`action.py`) kontrollerer bestillingen igen, og filerne hentes over https med kontrolsum. Der hentes fra alle udgivere (et bevidst valg), så en overtaget proxy kan lægge en hvilken som helst offentlig modelfil på serveren; modellen kører stadig uden rettigheder og uden net ud.
-- Upload-tjenesten kører som en tredje bruger uden rettigheder og nås kun fra admin-nettet på port 8445; den kan ikke åbne forbindelser ud og kan kun skrive i `/srv/llm-server/incoming`. Den kræver en billet fra ProxyADM, som kun gemmes som kontrolsum. Root kontrollerer filerne igen (GGUF, hele delte modeller, RAM, ingen links), gør dem til sine egne og registrerer deres SHA-256.
+- Upload-tjenesten kører som en tredje bruger uden rettigheder og nås kun fra admin-nettet på port 8445; den kan ikke åbne forbindelser ud og kan kun skrive i `/srv/llm-server/incoming`. Den kræver en billet fra ProxyADM, som kun gemmes som kontrolsum. Root kontrollerer filerne igen (GGUF, hele delte modeller, RAM, ingen links), gør dem root-ejede og registrerer deres SHA-256. En overtaget upload-tjeneste kunne dog holde en fil åben og ændre den bagefter; modellen kører uden rettigheder.
 
 ## Valg
 

@@ -128,7 +128,7 @@ pick_model() {
     26b "Gemma 4 26B: godt dansk, kræver 24 GB RAM (15 GB)" e4b "Gemma 4 E4B: hurtigere, 8 GB RAM (5 GB)" qwen4 "Qwen4 35B: til natanalysen, 40 GB RAM (33 GB)" 3>&1 1>&2 2>&3) || return
   [ "$new" != "$(saved MODEL)" ] || ! systemctl is-active -q llm-server || return      # samme model igen: en afbrudt hentning fortsætter
   if systemctl is-active -q "$HUNT"; then msg "Natanalysen er i gang. Stop den først."; return; fi
-  if yes_no "Skift til $new?\n\nSkal den hentes, er API'et væk imens; 33 GB kan tage timer. Er der ikke plads på disken, slettes de andre modeller først. De kan hentes igen."; then change --model "$new" --make-room; fi
+  if yes_no "Skift til $new?\n\nSkal den hentes, er API'et væk imens; 33 GB kan tage timer. Er der ikke plads på disken, slettes de andre modeller først. De kan hentes igen. Modeller, du har uploadet, slettes ikke."; then change --model "$new" --make-room; fi
 }
 
 show_log() { clear; journalctl -u llm-server -n 200 --no-pager -o short-iso | less -S; clear; }

@@ -25,6 +25,7 @@ import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))         # -I tager scriptets mappe ud af stien; den er root-ejet
+import action as a                                               # noqa: E402 - reglerne for en model; root kontrollerer igen
 import manage as m                                               # noqa: E402
 
 TIMEOUT = 120                   # sekunder uden data, før en forbindelse lukkes
@@ -32,6 +33,9 @@ MAX_FILE = 200 * 10**9
 FINISH = 12 * 3600            # så længe må en upload, der er begyndt i tide, tage
 SPARE = 4 * 10**9               # diskplads, der skal være til overs; som install.sh
 CHUNK = 1 << 20
+IDLE = 3600                  # så længe får efterladte filer lov at ligge, før de fjernes
+SWEEP = 600
+CHECK_FREE = 10**9           # så ofte ses der efter ledig plads under modtagelsen
 
 PAGE = """<!doctype html>
 <html lang="da"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -55,6 +59,7 @@ progress:not([hidden]) { display: block; width: 100%; height: 1.2rem; margin-top
 
 SCRIPT = """"use strict";
 const ticket = location.hash.slice(1);
+history.replaceState(null, "", "/");
 const $ = (s) => document.querySelector(s);
 const say = (text, bad) => { $("#msg").textContent = text; $("#msg").className = bad ? "error" : ""; };
 const head = { Authorization: "Bearer " + ticket };
@@ -89,7 +94,7 @@ $("#go").addEventListener("click", async () => {
   let before = 0;
   $("#bar").hidden = false;
   try {
-    for (const f of files) await call("/check", { name: f.name, size: f.size });
+    await call("/check", { files: files.map((f) => ({ name: f.name, size: f.size })) });
     for (const [i, f] of files.entries()) {
       await send(f, (loaded) => {
         $("#bar").value = (before + loaded) / total;
@@ -142,6 +147,25 @@ def check_name(root: str, name, size) -> None:
         raise Refused(507, f"for lidt diskplads: {name} kræver {(size + SPARE) // 10**9} GB, og der er {free // 10**9} GB ledig. Slet en model først")
 
 
+def check_all(root: str, listed) -> None:
+    """Må disse filer uploades sammen? Samme regler som root bruger bagefter, så intet afvises efter en lang upload."""
+    if not (isinstance(listed, list) and 0 < len(listed) <= m.MAX_PARTS and all(isinstance(f, dict) for f in listed)):
+        raise Refused(400, "vælg mindst én fil")
+    for f in listed:
+        check_name(root, f.get("name"), f.get("size"))
+    files = sorted((f["name"], f["size"]) for f in listed)
+    names = [n for n, _s in files]
+    if len(set(names)) != len(names) or not a.whole_model(names):
+        raise Refused(400, "vælg én model: alle delene af den og intet andet")
+    try:
+        a.entry_for(Path(root), a.upload_key(names), [(n, size, "0" * 64) for n, size in files], None)
+    except a.Problem as exc:
+        raise Refused(400, str(exc)) from None
+    total, free = sum(size for _n, size in files), shutil.disk_usage(Path(root) / m.INCOMING_DIR).free
+    if free < total + SPARE:
+        raise Refused(507, f"for lidt diskplads: modellen kræver {(total + SPARE) // 10**9} GB, og der er {free // 10**9} GB ledig. Slet en model først")
+
+
 def clean(root: str, owner: str) -> None:
     """En ny billet begynder forfra: det, en tidligere upload efterlod, fjernes, så det ikke fylder disken."""
     folder = Path(root) / m.INCOMING_DIR
@@ -163,13 +187,18 @@ def receive(root: str, name: str, length: int, stream) -> None:
             if first != b"GGUF":
                 raise Refused(400, f"{name} er ikke en GGUF-fil")
             fh.write(first)
-            left = length - len(first)
+            left, seen = length - len(first), 0
             while left:
+                if seen >= CHECK_FREE:
+                    seen = 0
+                    if shutil.disk_usage(folder).free < SPARE:
+                        raise Refused(507, "disken er ved at være fuld")
                 block = stream.read(min(CHUNK, left))
                 if not block:
                     raise Refused(400, "forbindelsen blev afbrudt")
                 fh.write(block)
                 left -= len(block)
+                seen += len(block)
         os.replace(part, folder / name)
     finally:
         part.unlink(missing_ok=True)
@@ -209,18 +238,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send(200, kind, text.encode("utf-8"))
 
     def do_POST(self) -> None:          # noqa: N802
-        owner = self._ticket()
-        if not owner:
-            return
         length = self.headers.get("Content-Length", "")
         if not length.isdigit() or int(length) > 20_000:
             self._answer(413, {"error": "forespørgslen er for stor"})
             return
+        raw = self.rfile.read(int(length))          # læses først: ellers får browseren en afbrudt forbindelse i stedet for forklaringen
+        owner = self._ticket()
+        if not owner:
+            return
         try:
-            body = json.loads(self.rfile.read(int(length)))
+            body = json.loads(raw)
             if self.path == "/check" and isinstance(body, dict):
                 clean(self.server.root, owner)
-                check_name(self.server.root, body.get("name"), body.get("size"))
+                check_all(self.server.root, body.get("files"))
                 self.server.started = owner
             elif self.path == "/done" and isinstance(body, dict):
                 self.server.done(body.get("files"))
@@ -240,7 +270,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         length = self.headers.get("Content-Length", "")
         name = urllib.parse.unquote(self.path[len("/file/"):]) if self.path.startswith("/file/") else ""
-        if not self.server.busy.acquire(blocking=False):
+        if not self.server.busy.acquire(timeout=3):        # oprydningen holder den et øjeblik; en anden upload holder den længe
             self._answer(409, {"error": "en anden fil uploades lige nu"})
             return
         try:
@@ -265,7 +295,37 @@ class Server(http.server.ThreadingHTTPServer):
     def __init__(self, address, context: ssl.SSLContext | None, root: str = "/", now=time.time):
         self.context, self.root, self.now, self.busy = context, root, now, threading.Lock()
         self.started = ""                                     # kontrolsummen af den billet, der har begyndt en upload
+        self.swept = 0.0
         super().__init__(address, Handler)
+
+    def service_actions(self) -> None:
+        if self.now() - self.swept >= SWEEP:
+            self.swept = self.now()
+            self.sweep()
+
+    def sweep(self) -> None:
+        """Fjern det, en afbrudt eller opgivet upload efterlod, så det ikke fylder disken uden at kunne ses i portalen. Intet røres,
+        mens der modtages, mens en bestilling venter, eller mens root arbejder med filerne."""
+        top = Path(self.root)
+        if not self.busy.acquire(blocking=False):
+            return
+        try:
+            if os.path.lexists(top / m.UPLOAD_REQUEST_FILE):
+                return
+            try:
+                job = json.loads(m.read(top / m.ACTION_FILE) or "null")
+                if job["state"] == "running" and job["action"] == "upload" and self.now() - job["started"] < 24 * 3600:
+                    return
+            except (ValueError, KeyError, TypeError):
+                pass
+            files = [f for f in (top / m.INCOMING_DIR).iterdir() if f.name.endswith((".gguf", ".gguf.part"))]
+            if files and self.now() - max(f.stat().st_mtime for f in files) > IDLE:
+                for f in files:
+                    f.unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"oprydningen i incoming fejlede: {exc.strerror}", flush=True)
+        finally:
+            self.busy.release()
 
     def done(self, files) -> None:
         """Bed root om at kontrollere og tage filerne i kataloget."""

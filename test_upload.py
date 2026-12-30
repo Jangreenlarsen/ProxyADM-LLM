@@ -2,10 +2,12 @@ import contextlib
 import hashlib
 import http.client
 import json
+import shutil
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import action as a
 import manage as m
@@ -62,8 +64,9 @@ class Page(Base):
         finally:
             conn.close()
 
-    def check(self, name, size):
-        return self.call("POST", "/check", json.dumps({"name": name, "size": size}).encode())
+    def check(self, name, size, *more):
+        files = [{"name": n, "size": s} for n, s in ((name, size), *more)]
+        return self.call("POST", "/check", json.dumps({"files": files}).encode())
 
     def test_the_page_holds_no_ticket_and_may_load_nothing_from_elsewhere(self):
         status, page, headers = self.call("GET", "/", ticket="")
@@ -90,11 +93,11 @@ class Page(Base):
         self.assertEqual(self.check("a.gguf", 10)[0], 401)
 
     def test_files_are_received_and_handed_to_root(self):
-        for name, body in zip(PARTS, BODY):
-            self.assertEqual(self.check(name, len(body))[0], 200)
+        both = [(name, len(body)) for name, body in zip(PARTS, BODY)]
+        self.assertEqual(self.check(*both[0], both[1])[0], 200)
         for name, body in zip(PARTS, BODY):
             self.assertEqual(self.call("PUT", f"/file/{name}", body)[0], 201)
-        self.assertEqual(self.check(PARTS[0], 10)[0], 200)                  # samme billet rydder ikke det, der er sendt
+        self.assertEqual(self.check("andet.gguf", 10)[0], 200)              # samme billet rydder ikke det, der er sendt
         self.assertEqual((self.root / m.INCOMING_DIR / PARTS[0]).read_bytes(), BODY[0])
         self.assertEqual(self.call("POST", "/done", json.dumps({"files": PARTS}).encode())[0], 200)
         a.main(str(self.root), None, lambda unit: "inactive", lambda: 5.0, unlocked)
@@ -111,12 +114,42 @@ class Page(Base):
         for name in ("..%2Fa.gguf", "a.bin", ".skjult.gguf", "a%20b.gguf"):
             self.assertEqual(self.call("PUT", f"/file/{name}", BODY[0])[0], 400, name)
         self.assertEqual(self.check("a.gguf", 10**15)[0], 400)
-        self.assertEqual(self.check("a.gguf", 150 * 10**9)[0], 507 if __import__("shutil").disk_usage(self.root).free < 154 * 10**9 else 200)
         (self.root / m.MODEL_DIR / "findes.gguf").write_bytes(b"GGUF")
         self.assertEqual(self.check("findes.gguf", 10)[0], 409)
         self.assertEqual(self.call("POST", "/done", b'{"files": ["mangler.gguf"]}')[0], 400)
         self.assertFalse((self.root / m.UPLOAD_REQUEST_FILE).exists())
         self.assertEqual([p.name for p in (self.root / m.INCOMING_DIR).iterdir() if p.name != ".ticket"], [])
+
+    def test_what_root_would_refuse_is_refused_before_anything_is_sent(self):
+        for args, text in ((("a.gguf", 60 * 10**9), "GB RAM"), ((PARTS[0], 10), "alle delene"), (("a.gguf", 10, ("b.gguf", 10)), "alle delene"),
+                           ((m.CATALOG["e4b"]["parts"][0][0], 10), "findes allerede")):
+            status, body, _h = self.check(*args)
+            self.assertEqual(status, 400, args)
+            self.assertIn(text, body["error"])
+
+    def test_all_parts_together_must_fit_on_the_disk(self):
+        usage = shutil.disk_usage(self.root)._replace(free=u.SPARE + 5000)
+        with mock.patch.object(u.shutil, "disk_usage", return_value=usage):
+            self.assertEqual(self.check(PARTS[0], 3000, (PARTS[1], 1000))[0], 200)
+            self.assertEqual(self.check(PARTS[0], 3000, (PARTS[1], 3000))[0], 507)
+
+    def test_what_an_abandoned_upload_left_is_removed_after_an_hour(self):
+        folder = self.root / m.INCOMING_DIR
+        left = folder / "a.gguf.part"
+        left.write_bytes(b"GGUF")
+        self.server.sweep()
+        self.assertTrue(left.exists())                                      # den er ny
+        self.clock += u.IDLE + 60
+        (self.root / m.UPLOAD_REQUEST_FILE).write_text("{}", encoding="utf-8")
+        self.server.sweep()
+        self.assertTrue(left.exists())                                      # en bestilling venter
+        (self.root / m.UPLOAD_REQUEST_FILE).unlink()
+        (self.root / m.ACTION_FILE).write_text(json.dumps({"state": "running", "action": "upload", "started": self.clock_now()}), encoding="utf-8")
+        self.server.sweep()
+        self.assertTrue(left.exists())                                      # root arbejder med filerne
+        (self.root / m.ACTION_FILE).unlink()
+        self.server.sweep()
+        self.assertFalse(left.exists())
 
     def test_a_new_ticket_clears_what_an_old_upload_left(self):
         (self.root / m.INCOMING_DIR / "gammel.gguf").write_bytes(b"GGUF")
@@ -131,6 +164,70 @@ class Register(Base):
         (self.root / m.UPLOAD_REQUEST_FILE).write_text(json.dumps({"files": names or list(files)}), encoding="utf-8")
         a.main(str(self.root), None, lambda unit: "inactive", lambda: 5.0, unlocked)
         return self.done()
+
+    def test_nothing_is_left_when_the_second_part_fails(self):
+        real = a.inspect
+
+        def failing(path):
+            if path.name == PARTS[1]:
+                raise OSError(5, "I/O-fejl")
+            return real(path)
+        with mock.patch.object(a, "inspect", failing), self.assertRaises(OSError):
+            self.upload(dict(zip(PARTS, BODY)))
+        self.assertEqual((self.left(), m.registry(self.root), self.done()["state"]), ([], {}, "failed"))
+
+    def test_nothing_is_left_when_the_move_is_stopped_halfway(self):
+        real = a.move
+
+        def stopped(path, target, info):
+            if path.name == PARTS[1]:
+                raise KeyboardInterrupt
+            real(path, target, info)
+        with mock.patch.object(a, "move", stopped), self.assertRaises(KeyboardInterrupt):
+            self.upload(dict(zip(PARTS, BODY)))
+        self.assertEqual((self.left(), m.registry(self.root)), ([], {}))
+
+    def test_an_uploaded_model_without_a_single_file_is_forgotten(self):
+        self.assertEqual(self.upload({"a.gguf": BODY[0]})["state"], "ok")
+        self.assertEqual(m.uploaded_files(str(self.root)), ["a.gguf"])
+        a.prune(self.root)
+        self.assertEqual(len(m.registry(self.root)), 1)
+        (self.root / m.MODEL_DIR / "a.gguf").unlink()
+        a.prune(self.root)
+        self.assertEqual(m.registry(self.root), {})
+
+    def test_an_upload_waits_for_another_change_to_finish(self):
+        busy, waited = [True, True], []
+
+        @contextlib.contextmanager
+        def lock(root):
+            yield not (busy and busy.pop())
+        (self.root / m.INCOMING_DIR / "a.gguf").write_bytes(BODY[0])
+        self.assertIsNone(a.register_upload(self.root, ["a.gguf"], lock, waited.append))
+        self.assertEqual(waited, [a.LOCK_PAUSE] * 2)
+
+        @contextlib.contextmanager
+        def never(root):
+            yield False
+        (self.root / m.INCOMING_DIR / "b.gguf").write_bytes(BODY[0])
+        self.assertIn("en time", a.register_upload(self.root, ["b.gguf"], never, lambda _s: None))
+        self.assertFalse((self.root / m.INCOMING_DIR / "b.gguf").exists())
+
+    def test_a_folder_with_a_model_name_does_not_stop_the_cleanup(self):
+        (self.root / m.INCOMING_DIR / "a.gguf").mkdir()
+        (self.root / m.UPLOAD_REQUEST_FILE).write_text('{"files": ["a.gguf"]}', encoding="utf-8")
+        a.main(str(self.root), None, lambda unit: "inactive", lambda: 5.0, unlocked)
+        self.assertEqual(self.done()["state"], "failed")
+        self.assertFalse((self.root / m.INCOMING_DIR / "a.gguf").exists())
+
+    def test_a_long_address_is_not_lost_between_the_service_and_root(self):
+        url = "https://huggingface.co/o/r/resolve/main/" + "/".join(["d" * 150] * 4) + "/" + "f" * 150 + ".gguf"
+        url += "?download=true"
+        order = json.dumps({"action": "add", "url": url, "model": m.url_key(url)}).encode()
+        self.assertGreater(len(order), m.MAX_BODY - 200)
+        path = self.root / m.UPLOAD_REQUEST_FILE
+        path.write_bytes(order + b" " * m.MAX_BODY)                           # længere end det, portalen kan sende
+        self.assertEqual(a.read_request(path, {})["url"], url)
 
     def left(self):
         return sorted(p.name for f in (m.INCOMING_DIR, m.MODEL_DIR) for p in (self.root / f).iterdir())

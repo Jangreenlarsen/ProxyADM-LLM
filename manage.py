@@ -358,12 +358,21 @@ class Server(http.server.ThreadingHTTPServer):
         super().finish_request(request, client_address)
 
 
+def uploaded_files(root: str = "/") -> list[str]:
+    """Filerne i modeller uploadet fra en pc: de har ingen kilde og må ikke slettes for at få plads."""
+    return [f for e in registry(Path(root)).values() if e.get("source") is None for f, *_ in e["parts"]]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int)
     ap.add_argument("--api-port", type=int)
     ap.add_argument("--model-spec", help="udskriv en hentet models filer (til install.sh)")
+    ap.add_argument("--uploaded-files", action="store_true", help="udskriv filerne i uploadede modeller (til install.sh)")
     a = ap.parse_args()
+    if a.uploaded_files:
+        print(" ".join(uploaded_files()))
+        return
     if a.model_spec is not None:
         spec = model_spec(a.model_spec)
         if not spec:

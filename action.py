@@ -36,6 +36,7 @@ HF = "https://huggingface.co"
 MAX_ANSWER = 4_000_000                                          # svaret fra Hugging Faces API
 SPARE = 4_000_000_000                                           # diskplads, der skal være til overs; som install.sh
 SPLIT = re.compile(r"(.+)-(\d{5})-of-(\d{5})\.gguf")
+LOCK_TRIES, LOCK_PAUSE = 360, 10                                # en upload venter op til en time på en anden ændring
 
 
 def read_request(path: Path, every: dict) -> dict | None:
@@ -43,11 +44,11 @@ def read_request(path: Path, every: dict) -> dict | None:
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         with os.fdopen(fd, "rb") as fh:
-            raw = fh.read(m.MAX_BODY + 1) if stat.S_ISREG(os.fstat(fh.fileno()).st_mode) else b""
+            raw = fh.read(2 * m.MAX_BODY + 1) if stat.S_ISREG(os.fstat(fh.fileno()).st_mode) else b""
     except OSError:
         raw = b""
     try:
-        d = json.loads(raw) if len(raw) <= m.MAX_BODY else None
+        d = json.loads(raw) if len(raw) <= 2 * m.MAX_BODY else None
     except (ValueError, RecursionError):
         return None
     if not isinstance(d, dict) or d.get("action") not in m.ACTIONS:
@@ -70,7 +71,7 @@ def clear_request(path: Path) -> None:
     except FileNotFoundError:
         pass
     except OSError as exc:
-        print(f"bestillingen kunne ikke fjernes: {exc.strerror}", flush=True)
+        print(f"{path.name} kunne ikke fjernes: {exc.strerror}", flush=True)
 
 
 def save(root: Path, state: dict) -> None:
@@ -309,9 +310,9 @@ def whole_model(files: list[str]) -> bool:
     return files == [f"{split.group(1)}-{i:05d}-of-{split.group(3)}.gguf" for i in range(1, int(split.group(3)) + 1)]
 
 
-def take_over(path: Path, target: Path) -> tuple[int, str]:
-    """Gør en uploadet fil til roots og flyt den på plads. → (størrelse, sha256). Mappen tilhører upload-brugeren, så alt sker på den
-    åbnede fil, og et link eller en udskiftet fil afvises."""
+def inspect(path: Path) -> tuple[os.stat_result, str]:
+    """Kontrollér en uploadet fil og gør den til roots. → (stat, sha256). Mappen tilhører upload-brugeren, så alt sker på den åbnede
+    fil; der læses højst den størrelse, filen havde, og er den ændret imens, afvises den."""
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
     except OSError:
@@ -322,47 +323,81 @@ def take_over(path: Path, target: Path) -> tuple[int, str]:
             raise Problem(f"{path.name} er ikke en almindelig fil")
         if fh.read(4) != b"GGUF":
             raise Problem(f"{path.name} er ikke en GGUF-fil")
-        digest = hashlib.sha256(b"GGUF")
-        for block in iter(lambda: fh.read(1 << 20), b""):
-            digest.update(block)
+        digest, left = hashlib.sha256(b"GGUF"), info.st_size - 4
+        while left > 0:
+            data = fh.read(min(1 << 20, left))
+            if not data:
+                break
+            digest.update(data)
+            left -= len(data)
+        after = os.fstat(fd)
+        if left or (after.st_size, after.st_mtime_ns) != (info.st_size, info.st_mtime_ns):
+            raise Problem(f"{path.name} blev ændret undervejs; upload den igen")
         if hasattr(os, "fchown"):
             if os.geteuid() == 0:
                 os.fchown(fd, 0, 0)
             os.fchmod(fd, 0o644)
+    return info, digest.hexdigest()
+
+
+def move(path: Path, target: Path, info: os.stat_result) -> None:
+    """Flyt den kontrollerede fil på plads; er det ikke længere den samme fil, afvises den."""
     os.replace(path, target)
     moved = os.lstat(target)
     if (moved.st_dev, moved.st_ino) != (info.st_dev, info.st_ino):
-        target.unlink()
+        clear_request(target)
         raise Problem(f"{path.name} blev skiftet ud undervejs")
-    return info.st_size, digest.hexdigest()
 
 
-def register_upload(root: Path, files: list[str], lock=install_lock) -> str | None:
+def take_in(root: Path, files: list[str]) -> str | None:
+    """Kontrollér alle filer, skriv posten i registret, og flyt dem så. Posten skrives før flytningen: afbrydes den af et strømsvigt,
+    står modellen som delvis i portalen og kan slettes eller uploades igen."""
     incoming, folder, key = root / m.INCOMING_DIR, root / m.MODEL_DIR, upload_key(files)
-    moved = []
-    with lock(root) as free:
-        if not free:
-            return "en anden ændring er i gang på LLM-serveren; upload igen, når den er færdig"
-        try:
-            if not whole_model(files):
-                raise Problem("vælg én model: alle delene af den og intet andet")
-            sizes = []
-            for name in files:
-                if os.path.lexists(folder / name):
-                    raise Problem(f"{name} findes allerede på serveren")
-                sizes.append(m.size_of(incoming / name))
-            entry_for(root, key, [(n, size or 1, "0" * 64) for n, size in zip(files, sizes)], None)     # RAM og navne, før noget flyttes
-            parts = []
-            for name in files:
-                size, digest = take_over(incoming / name, folder / name)
-                moved.append(folder / name)
-                parts.append((name, size, digest))
-            register(root, key, entry_for(root, key, parts, None))
-        except Problem as exc:
-            for path in (*moved, *(incoming / n for n in files)):
-                path.unlink(missing_ok=True)
+    moved, registered = [], False
+    try:
+        if not whole_model(files):
+            raise Problem("vælg én model: alle delene af den og intet andet")
+        sizes = []
+        for name in files:
+            if os.path.lexists(folder / name):
+                raise Problem(f"{name} findes allerede på serveren")
+            sizes.append(m.size_of(incoming / name))
+        entry_for(root, key, [(n, size or 1, "0" * 64) for n, size in zip(files, sizes)], None)     # RAM og navne, før noget læses
+        checked = [(name, *inspect(incoming / name)) for name in files]
+        register(root, key, entry_for(root, key, [(name, info.st_size, digest) for name, info, digest in checked], None))
+        registered = True
+        for name, info, _digest in checked:
+            move(incoming / name, folder / name, info)
+            moved.append(folder / name)
+    except BaseException as exc:
+        for path in (*moved, *(incoming / n for n in files)):
+            clear_request(path)
+        if registered:
+            register(root, key, None)
+        if isinstance(exc, Problem):
             return str(exc)
+        raise
     return None
+
+
+def register_upload(root: Path, files: list[str], lock=install_lock, sleep=time.sleep) -> str | None:
+    """Vent på, at en anden ændring bliver færdig: en stor upload skal ikke sendes igen, fordi menuen eller et skift var i gang."""
+    for _ in range(LOCK_TRIES):
+        with lock(root) as free:
+            if free:
+                return take_in(root, files)
+        sleep(LOCK_PAUSE)
+    for name in files:
+        clear_request(root / m.INCOMING_DIR / name)
+    return "en anden ændring har været i gang på LLM-serveren i en time; upload igen, når den er færdig"
+
+
+def prune(root: Path) -> None:
+    """Fjern uploadede modeller uden en eneste fil (afbrudt mellem registrering og flytning): de kan ikke hentes igen."""
+    for key, entry in m.registry(root).items():
+        names = [f for f, *_ in entry["parts"]]
+        if entry.get("source") is None and not any((root / m.MODEL_DIR / n).exists() for n in names):
+            register(root, key, None)
 
 
 def add(root: Path, url: str, model: str, run, get=hf_json, lock=install_lock) -> str | None:
@@ -376,7 +411,7 @@ def add(root: Path, url: str, model: str, run, get=hf_json, lock=install_lock) -
     return None
 
 
-def uploaded(top: Path, now, lock) -> int:
+def uploaded(top: Path, now, lock, sleep) -> int:
     """Upload-tjenestens bestilling: kontrollér filerne og tag dem i kataloget."""
     files = read_upload(top / m.UPLOAD_REQUEST_FILE)
     try:
@@ -390,7 +425,7 @@ def uploaded(top: Path, now, lock) -> int:
         print("ingen gyldig upload", flush=True)
         return 0
     try:
-        error = register_upload(top, files, lock)
+        error = register_upload(top, files, lock, sleep)
     except BaseException:
         save(top, {**job, "state": "failed", "finished": now(), "error": "en fejl på LLM-serveren; se loggen: journalctl -u llm-action"})
         raise
@@ -398,10 +433,11 @@ def uploaded(top: Path, now, lock) -> int:
     return 0
 
 
-def main(root: str = "/", run=shell, state=m.unit_state, now=time.time, lock=install_lock, get=hf_json) -> int:
+def main(root: str = "/", run=shell, state=m.unit_state, now=time.time, lock=install_lock, get=hf_json, sleep=time.sleep) -> int:
     top = Path(root)
+    prune(top)
     if not os.path.lexists(top / m.REQUEST_FILE) and os.path.lexists(top / m.UPLOAD_REQUEST_FILE):
-        return uploaded(top, now, lock)
+        return uploaded(top, now, lock, sleep)
     req = read_request(top / m.REQUEST_FILE, m.known(root))
     try:
         if req is not None:
