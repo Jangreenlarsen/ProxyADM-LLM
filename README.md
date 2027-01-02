@@ -67,6 +67,8 @@ Debian opdaterer sig selv (`unattended-upgrades`). llama.cpp og modellen er lås
 
 Vælg *Søg efter opdatering* i menuen. Serveren henter den nyeste udgivelse fra GitHub-repoet i filen `REPO`. Den installeres kun, hvis den er underskrevet med nøglen i `release.pub` og er nyere end den installerede. Nøgle, certifikat og indstillinger bevares. Kan den nye version ikke starte, lægges den gamle tilbage. Intet opdateres af sig selv. En ny ISO er kun nødvendig til nyinstallation.
 
+Fra version 0.8.0 kan det samme gøres fra ProxyADM under Administration → LLM-server. Portalen kan kun bede serveren søge og installere den nyeste underskrevne udgivelse; den kan hverken vælge en anden udgave eller sende filer.
+
 Ny udgivelse: ret `VERSION` og `CHANGELOG.md`, commit og push `main`, og kør `LLM_SIGN_KEY=<nøgle> bash release.sh --publish` på udviklingsmaskinen.
 
 ## Status i ProxyADM

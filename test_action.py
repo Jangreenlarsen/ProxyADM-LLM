@@ -274,5 +274,71 @@ class Add(Base):
         self.assertEqual(list(m.registry(self.root)), ["c1111111111"])
 
 
+class ServerUpdate(Base):
+    """«Søg efter opdatering» og «opdatér» fra ProxyADM: llm-update gør arbejdet; her prøves bestillingen og resultatet."""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / m.VERSION_FILE).parent.mkdir(parents=True, exist_ok=True)
+        self.installed("0.8.0")
+
+    def installed(self, version):
+        (self.root / m.VERSION_FILE).write_text(version + "\n", encoding="utf-8")
+
+    def ask(self, action, table=None):
+        return m.order(json.dumps({"action": action}).encode(), str(self.root), lambda u: self.state(u, table))
+
+    def run_main(self, code, output, then=None):
+        def run(args):
+            self.calls.append(args[-1])
+            if then:
+                self.installed(then)
+            return code, output
+        a.main(str(self.root), run, self.state, lambda: 100.0)
+        return self.done()
+
+    def test_a_newer_version_is_found_with_its_notes(self):
+        self.assertEqual(self.ask("check"), {"action": "check"})
+        self.assertEqual(m.last_action(str(self.root), self.state), {"state": "running", "action": "check", "model": ""})
+        done = self.run_main(0, "Version 0.9.0 er klar (du har 0.8.0).\n\n- nyt i 0.9.0\n- mere\n")
+        self.assertEqual((done["state"], done["action"], self.calls), ("ok", "check", ["--check"]))
+        self.assertEqual(m.update_info(self.root), {"checked": 100.0, "latest": "0.9.0", "available": True, "notes": "- nyt i 0.9.0\n- mere", "error": ""})
+        self.installed("0.9.0")                            # fx opdateret i menuen bagefter
+        self.assertEqual((m.update_info(self.root)["available"], m.update_info(self.root)["notes"]), (False, ""))
+
+    def test_nothing_new_and_a_failure(self):
+        self.ask("check")
+        self.run_main(3, "Du har den nyeste version (0.8.0).\n")
+        self.assertEqual((m.update_info(self.root)["latest"], m.update_info(self.root)["available"]), ("0.8.0", False))
+        self.ask("check")
+        done = self.run_main(1, "FEJL: opdateringen kunne ikke hentes fra GitHub\n")
+        self.assertEqual((done["state"], done["error"]), ("failed", "opdateringen kunne ikke hentes fra GitHub"))
+        self.assertEqual(m.update_info(self.root)["error"], "opdateringen kunne ikke hentes fra GitHub")
+
+    def test_the_update_is_installed_and_remembered(self):
+        self.ask("update")
+        done = self.run_main(0, "Opdateret til version 0.9.0.\n", then="0.9.0")
+        self.assertEqual((done["state"], done["action"], self.calls), ("ok", "update", ["--apply"]))
+        self.assertEqual((m.update_info(self.root)["latest"], m.update_info(self.root)["available"]), ("0.9.0", False))
+
+    def test_a_failed_update_says_why(self):
+        self.ask("update")
+        done = self.run_main(1, "FEJL: tjenesten kunne ikke starte\nFEJL: version 0.9.0 kunne ikke installeres; version 0.8.0 kører igen\n")
+        self.assertEqual(done["error"], "version 0.9.0 kunne ikke installeres; version 0.8.0 kører igen (årsag: tjenesten kunne ikke starte)")
+
+    def test_nothing_but_the_two_words_and_not_while_the_test_runs(self):
+        for raw in (b'{"action":"update","model":"26b"}', b'{"action":"update","url":"https://example.org/x.tar.gz"}', b'{"action":"check","version":"1.0.0"}'):
+            with self.assertRaises(m.Refused, msg=raw):
+                m.order(raw, str(self.root), self.state)
+        with self.assertRaisesRegex(m.Refused, "prøve"):
+            self.ask("update", {"llm-hunt.service": "active"})
+        self.assertFalse((self.root / m.REQUEST_FILE).exists())
+        self.assertEqual(self.ask("check", {"llm-hunt.service": "active"}), {"action": "check"})      # kun et spørgsmål til GitHub
+        with self.assertRaisesRegex(m.Refused, "i gang"):
+            self.ask("update")
+        self.request('{"action":"update","model":"26b"}')
+        self.assertIsNone(a.read_request(self.root / m.REQUEST_FILE, m.known(self.root)))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -31,6 +31,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))         # -I tager scri
 import manage as m                                               # noqa: E402
 
 INSTALL = "opt/llm-server/setup/install.sh"
+UPDATE = "opt/llm-server/setup/llm-update"
+_NEWER = re.compile(r"^Version (\d{1,6}\.\d{1,6}\.\d{1,6}) er klar", re.M)
 LOCK = "run/llm-server-install.lock"                            # samme lås som install.sh
 HF = "https://huggingface.co"
 MAX_ANSWER = 4_000_000                                          # svaret fra Hugging Faces API
@@ -51,6 +53,8 @@ def read_request(path: Path, every: dict) -> dict | None:
         d = json.loads(raw) if len(raw) <= 2 * m.MAX_BODY else None
     except (ValueError, RecursionError):
         return None
+    if isinstance(d, dict) and d.get("action") in m.SERVER_ACTIONS:
+        return {"action": d["action"]} if set(d) == {"action"} else None
     if not isinstance(d, dict) or d.get("action") not in m.ACTIONS:
         return None
     if d["action"] == "add":                       # nøglen regnes ud fra adressen; bestillingens egen bruges ikke
@@ -100,6 +104,51 @@ def why(output: str) -> str:
     if "--make-room" in text:
         text = text.split("Med --make-room")[0].strip() + " Slet en model først."
     return text[:300]
+
+
+def save_update(root: Path, data: dict) -> None:
+    path = root / m.UPDATE_FILE
+    staged = path.with_suffix(".new")
+    staged.write_text(json.dumps(data), encoding="utf-8")
+    os.chmod(staged, 0o644)
+    os.replace(staged, path)
+
+
+def update_error(output: str) -> str:
+    errors = [ln[5:].strip() for ln in output.splitlines() if ln.startswith("FEJL:")]
+    if not errors:
+        return "llm-update fejlede; se loggen: journalctl -u llm-action"
+    if len(errors) == 1:
+        return errors[0][:300]
+    return f"{errors[-1]} (årsag: {errors[0]})"[:300]      # efter en tilbagerulning står årsagen i den første linje
+
+
+def check(root: Path, run, now) -> str | None:
+    """Spørg GitHub (llm-update --check: underskriften kontrolleres, og intet installeres). → fejltekst eller None."""
+    code, output = run(["/bin/bash", str(root / UPDATE), "--check"])
+    installed = m.read(root / m.VERSION_FILE).strip()
+    newer = _NEWER.search(output) if code == 0 else None
+    if newer:                                   # linjerne efter overskriften er udgavens noter
+        save_update(root, {"checked": now(), "latest": newer.group(1), "notes": output[newer.end():].partition("\n")[2].strip()[:m.MAX_NOTES], "error": ""})
+        return None
+    if code in (0, 3):
+        save_update(root, {"checked": now(), "latest": installed, "notes": "", "error": ""})
+        return None
+    error = update_error(output)
+    save_update(root, {"checked": now(), "latest": "", "notes": "", "error": error})
+    return error
+
+
+def update(root: Path, run, now, lock=None) -> str | None:
+    """Installér den nyeste underskrevne udgave, som menuen gør det (den gamle lægges tilbage, hvis den nye ikke kan startes)."""
+    with (lock or install_lock)(root) as free:          # låsen slippes igen: install.sh tager den selv
+        if not free:
+            return "en anden ændring er i gang på LLM-serveren; prøv igen, når den er færdig"
+    code, output = run(["/bin/bash", str(root / UPDATE), "--apply"])
+    if code:
+        return update_error(output)
+    save_update(root, {"checked": now(), "latest": m.read(root / m.VERSION_FILE).strip(), "notes": "", "error": ""})
+    return None
 
 
 def active_key(root: Path) -> str | None:
@@ -441,7 +490,7 @@ def main(root: str = "/", run=shell, state=m.unit_state, now=time.time, lock=ins
     req = read_request(top / m.REQUEST_FILE, m.known(root))
     try:
         if req is not None:
-            job = {"state": "running", "action": req["action"], "model": req["model"], "started": now()}
+            job = {"state": "running", "action": req["action"], "model": req.get("model", ""), "started": now()}
             save(top, job)              # før bestillingen fjernes, så den aldrig ser færdig ud imellem
     finally:
         clear_request(top / m.REQUEST_FILE)
@@ -449,8 +498,12 @@ def main(root: str = "/", run=shell, state=m.unit_state, now=time.time, lock=ins
         print("ingen gyldig bestilling", flush=True)
         return 0
     try:
-        if state("llm-hunt.service") in ("active", "activating"):
+        if req["action"] == "check":
+            error = check(top, run, now)
+        elif state("llm-hunt.service") in ("active", "activating"):
             error = "natanalysens prøve kører på LLM-serveren; stop den i menuen først"
+        elif req["action"] == "update":
+            error = update(top, run, now, lock)
         elif req["action"] == "use":
             error = use(top, req["model"], run, state, lock)
         elif req["action"] == "add":

@@ -1,5 +1,10 @@
 # Ændringer
 
+## 0.8.0 (2027-01-02)
+
+- ProxyADM kan søge efter en ny udgave af LLM-serveren og installere den (Administration → LLM-server). Det er den samme opdatering som i menuen: kun en underskrevet og nyere udgave, og den gamle lægges tilbage, hvis den nye ikke kan startes.
+- Denne udgave skal installeres fra menuen (*Søg efter opdatering*); derefter kan det gøres fra ProxyADM.
+
 ## 0.7.0 (2026-12-30)
 
 - ProxyADM kan få serveren til at hente en ny model fra Hugging Face ud fra adressen på en `.gguf`-fil, også delte modeller. Størrelse og SHA-256 slås op, en afbrudt hentning fortsætter, og RAM og diskplads tjekkes først. Hentede modeller kan bruges og slettes som de andre.

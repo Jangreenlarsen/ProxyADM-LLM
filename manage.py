@@ -2,8 +2,8 @@
 """Administrationstjenesten: proxyen kan spørge om serverens tilstand, uden at nogen logger ind.
 
 Kører som sin egen bruger uden rettigheder, på sin egen port med sin egen nøgle, og kun proxyen kan nå den (firewall og systemd).
-GET /status fortæller, hvordan serveren har det. POST /action bestiller «brug model» eller «slet model» for en model i kataloget herunder:
-tjenesten skriver kun bestillingen, og root-enheden llm-action (action.py) kontrollerer den igen og udfører den.
+GET /status fortæller, hvordan serveren har det. POST /action bestiller «brug model» eller «slet model» for en model i kataloget herunder,
+eller «søg efter opdatering» og «opdatér» af serverens egne scripts (llm-update): tjenesten skriver kun bestillingen, og root-enheden llm-action (action.py) kontrollerer den igen og udfører den.
 Nøgle og certifikat får tjenesten af systemd (LoadCredential).
 
     manage.py --port 8444 --api-port 8443
@@ -34,6 +34,10 @@ REQUEST_FILE = "run/llm-manage/request.json"            # tjenestens RuntimeDire
 ACTION_FILE = "var/lib/llm-server-action/action.json"   # skrevet af root, læst af alle
 REGISTRY_FILE = "var/lib/llm-server-action/models.json"   # modeller hentet udefra; skrevet af root, læst af alle
 ACTIONS = ("use", "delete", "add")
+SERVER_ACTIONS = ("check", "update")                   # llm-update: ingen model, og portalen kan ikke vælge, hvad der installeres
+UPDATE_FILE = "var/lib/llm-server-action/update.json"    # seneste søgning efter en ny udgave; skrevet af root, læst af alle
+MAX_NOTES = 2000
+_VERSION = re.compile(r"(\d{1,6})\.(\d{1,6})\.(\d{1,6})")
 TICKET_FILE = "run/llm-manage/ticket.json"             # billetten til en upload (kun dens sha256); upload.py læser den
 UPLOAD_REQUEST_FILE = "run/llm-upload/request.json"    # upload-tjenestens bestilling til root
 INCOMING_DIR = "srv/llm-server/incoming"
@@ -168,7 +172,7 @@ def last_action(root: str = "/", state=unit_state) -> dict | None:
     if pending:
         try:
             d = json.loads(pending)
-            return {"state": "running", "action": d["action"], "model": d["model"]}
+            return {"state": "running", "action": d["action"], "model": d.get("model", "")}
         except (ValueError, KeyError, TypeError):
             pass
     try:
@@ -180,6 +184,24 @@ def last_action(root: str = "/", state=unit_state) -> dict | None:
     if d.get("state") == "running" and state("llm-action.service") not in ("active", "activating"):
         d = {**d, "state": "failed", "error": "ændringen blev afbrudt, fx af en genstart"}
     return d
+
+
+def version_of(text) -> tuple | None:
+    found = _VERSION.fullmatch(text) if isinstance(text, str) else None
+    return tuple(int(x) for x in found.groups()) if found else None
+
+
+def update_info(root: str | Path = "/") -> dict:
+    """Det, den seneste søgning fandt. Om der er noget nyt, regnes ud fra den installerede version, så svaret også passer efter en opdatering."""
+    try:
+        d = json.loads(read(Path(root) / UPDATE_FILE) or "null")
+    except (ValueError, RecursionError):
+        d = None
+    d = d if isinstance(d, dict) else {}
+    latest, now = version_of(d.get("latest")), version_of(read(Path(root) / VERSION_FILE).strip())
+    available = bool(latest and now and latest > now)
+    return {"checked": d["checked"] if type(d.get("checked")) in (int, float) else None, "latest": d["latest"] if latest else "",
+            "available": available, "notes": str(d.get("notes") or "")[:MAX_NOTES] if available else "", "error": str(d.get("error") or "")[:300]}
 
 
 class Refused(Exception):
@@ -211,19 +233,20 @@ def order(raw: bytes, root: str = "/", state=unit_state) -> dict:
     every = known(root)
     if d == {"action": "ticket"}:
         return ticket(root)
+    server = d in [{"action": a} for a in SERVER_ACTIONS]
     if isinstance(d, dict) and set(d) == {"action", "url"} and d["action"] == "add":
         if not url_key(d["url"]):
             raise Refused(400, "adressen skal være en .gguf-fil på huggingface.co (…/resolve/… eller …/blob/…)")
         d = {"action": "add", "model": url_key(d["url"]), "url": d["url"]}
-    elif not isinstance(d, dict) or set(d) != {"action", "model"} or d["action"] not in ("use", "delete") or not isinstance(d["model"], str) \
-            or d["model"] not in every:
+    elif not server and (not isinstance(d, dict) or set(d) != {"action", "model"} or d["action"] not in ("use", "delete")
+                         or not isinstance(d["model"], str) or d["model"] not in every):
         raise Refused(400, "ukendt handling eller model")
     path = top / REQUEST_FILE
     if path.exists() or (last_action(root, state) or {}).get("state") == "running":
         raise Refused(409, "en anden ændring er i gang; vent til den er færdig")
-    if state("llm-hunt.service") in ("active", "activating"):
+    if d["action"] != "check" and state("llm-hunt.service") in ("active", "activating"):
         raise Refused(409, "natanalysens prøve kører på LLM-serveren; stop den i menuen først")
-    entry = next((c for c in catalog(top / MODEL_DIR, unit_value(read(top / UNIT_FILE), "--alias"), every) if c["key"] == d["model"]), None)
+    entry = None if server else next((c for c in catalog(top / MODEL_DIR, unit_value(read(top / UNIT_FILE), "--alias"), every) if c["key"] == d["model"]), None)
     if d["action"] == "add" and entry and entry["have"]:
         raise Refused(409, "modellen ligger allerede på serveren")
     if d["action"] == "delete" and entry["active"]:
@@ -279,6 +302,7 @@ def status(api_port: int, cafile: str, root: str = "/", service=service_state, a
         "models": models(top / MODEL_DIR),
         "catalog": catalog(top / MODEL_DIR, unit_value(unit, "--alias"), known(root)),
         "action": last_action(root),
+        "update": update_info(root),
         "disk": space,
         "ram": meminfo(read(top / "proc/meminfo")),
         "cores": os.cpu_count(),

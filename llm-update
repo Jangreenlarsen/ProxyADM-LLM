@@ -49,6 +49,8 @@ if [ "$MODE" = --check ]; then
   exit 0
 fi
 
+# Er en anden ændring i gang (fx et modelskift i menuen), ville både installationen og tilbagerulningen stoppe på install.sh's lås
+(flock -n 9) 9>>/run/llm-server-install.lock || die "en anden ændring er i gang på LLM-serveren; intet er ændret, prøv igen, når den er færdig"
 echo "Opdaterer fra $NOW til $NEW"
 rm -rf -- "$OLD.new"; cp -a "$SETUP" "$OLD.new"; rm -rf -- "$OLD"; mv "$OLD.new" "$OLD"
 if bash "$W/llm-server/install.sh" </dev/null; then

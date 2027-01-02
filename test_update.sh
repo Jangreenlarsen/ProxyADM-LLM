@@ -38,5 +38,8 @@ pack 0.11.0 0 key $NS; echo x >> "$T/web/llm-server.tar.gz"; expect "ændret pak
 pack 0.11.0 0 key $NS; rm "$T/web/llm-server.tar.gz.sig"; expect "manglende underskrift afvises" 1 "kunne ikke hentes" 0.10.0 --apply
 pack 0.11.0 1 key $NS;       expect "fejlet installation rulles tilbage" 1 "0.10.0 kører igen" 0.10.0 --apply
 pack x 0 key $NS;            expect "ugyldigt nummer afvises" 1 "gyldigt versionsnummer" 0.10.0 --apply
+pack 0.11.0 0 key $NS; exec 7>>/run/llm-server-install.lock; flock -n 7
+expect "en anden ændring i gang: intet rulles tilbage" 1 "intet er ændret" 0.10.0 --apply
+exec 7>&-
 [ -z "$(ls -d /var/tmp/llm-update.* 2>/dev/null)" ] || { echo "FEJL  midlertidige mapper ligger tilbage"; bad=1; }
 exit $bad
